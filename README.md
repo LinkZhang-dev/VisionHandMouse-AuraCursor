@@ -1,4 +1,4 @@
-[![Chinese](https://img.shields.io/badge/lang-%E4%B8%AD%E6%96%87-lightgrey?style=for-the-badge)](README.zh-CN.md)
+[![中文](https://img.shields.io/badge/lang-%E4%B8%AD%E6%96%87-lightgrey?style=for-the-badge)](README.zh-CN.md)
 
 # AuraCursor
 
