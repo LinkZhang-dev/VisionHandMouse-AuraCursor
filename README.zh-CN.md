@@ -1,5 +1,4 @@
 [AuraCursor_README__ZH_.md](https://github.com/user-attachments/files/37011151/AuraCursor_README__ZH_.md)
-[![English](https://img.shields.io/badge/lang-English-lightgrey?style=for-the-badge)](README.md) [![中文](https://img.shields.io/badge/lang-%E4%B8%AD%E6%96%87-blue?style=for-the-badge)](README.zh-CN.md)
 
 # AuraCursor
 
