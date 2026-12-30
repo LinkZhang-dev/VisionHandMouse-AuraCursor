@@ -36,7 +36,7 @@ enum CalibrationCorner: Int, CaseIterable {
     }
 }
 
-/// 校准阶段：四角依次标定 -> 中心居中就绪 -> 1.2秒静止防抖采样
+/// 校准阶段：四角依次标定 -> 中心居中静止采样 1.2 秒
 enum CalibrationStage: Equatable {
     case corner(CalibrationCorner)
     case centerReady
@@ -46,23 +46,6 @@ enum CalibrationStage: Equatable {
         switch self {
         case .corner(let c): return c.rawValue + 1
         case .centerReady, .centerSampling: return 5
-        }
-    }
-}
-
-/// 狙击精瞄辅助按键选项
-enum SniperKey: String, CaseIterable, Identifiable {
-    case option = "Option ⌥"
-    case shift = "Shift ⇧"
-    case fn = "Fn"
-    
-    var id: String { rawValue }
-    
-    func isPressed(in flags: CGEventFlags) -> Bool {
-        switch self {
-        case .option: return flags.contains(.maskAlternate)
-        case .shift:  return flags.contains(.maskShift)
-        case .fn:     return flags.contains(.maskSecondaryFn)
         }
     }
 }
@@ -109,7 +92,7 @@ private enum HomographySolver {
     }
 }
 
-// MARK: - 后台手部骨骼视觉采集（显式 nonisolated，兼容默认 MainActor 隔离）
+// MARK: - 后台手部视觉采集
 
 nonisolated private struct HandSample: Sendable {
     let hasPrimaryHand: Bool
@@ -117,7 +100,6 @@ nonisolated private struct HandSample: Sendable {
     let primaryPalm: simd_double2
     let primaryIndexRatio: Double
     let primaryMiddleRatio: Double
-    let palmTiltCompression: Double
     let hasSecondaryHand: Bool
     let secondaryPalm: simd_double2
     let secondaryIndexRatio: Double
@@ -134,33 +116,28 @@ nonisolated struct CameraPreviewFrame: @unchecked Sendable {
 nonisolated private struct ParsedHand {
     let palm: simd_double2
     let scale: Double
-    let tiltCompression: Double
     let indexRatio: Double?
     let middleRatio: Double?
     let coreJoints: [VNHumanHandPoseObservation.JointName: (pos: simd_double2, conf: Double)]
     let joints: [VNHumanHandPoseObservation.JointName: CGPoint]
 }
 
-/// 高帧率手部摄像头视觉服务：解锁高帧率 + 复用 Vision 请求 + 抗倾角透视补偿 + 关节遮挡防断触
 nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "com.visionhandmouse.camera.session")
     private let visionQueue = DispatchQueue(label: "com.visionhandmouse.camera.vision", qos: .userInteractive)
     private let ciContext = CIContext(options: nil)
-    
     private let handPoseRequest = VNDetectHumanHandPoseRequest()
     
     private let stateLock = NSLock()
     private var _previewEnabled: Bool = false
     private var _maxHandCount: Int = 2
     
-    // 以下追踪状态仅在 visionQueue 串行访问
     private var lastPrimaryPalm: simd_double2?
     private var runningHandScale: Double?
     private var lastCoreOffsets: [VNHumanHandPoseObservation.JointName: simd_double2] = [:]
     private var lastValidIndexRatio: Double = 0.65
     private var lastValidMiddleRatio: Double = 0.65
-    private var lastValidTilt: Double = 1.0
     private var lastValidIndexTime: Date = .distantPast
     private var lastValidMiddleTime: Date = .distantPast
     private var lastHandDetectedTime: Date = .distantPast
@@ -203,7 +180,7 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
     func start() {
         let desc = Bundle.main.object(forInfoDictionaryKey: "NSCameraUsageDescription") as? String
         guard let desc, !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            onStatusChange?("请在 Xcode Info 填写摄像头权限说明", false)
+            onStatusChange?("缺少摄像头权限说明", false)
             return
         }
         
@@ -212,7 +189,7 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
         case .authorized:
             startSessionOnQueue()
         case .notDetermined:
-            onStatusChange?("等待摄像头授权…", false)
+            onStatusChange?("等待授权摄像头…", false)
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 guard let self else { return }
                 if granted {
@@ -222,7 +199,7 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
                 }
             }
         case .denied, .restricted:
-            onStatusChange?("请在系统设置开启摄像头权限", false)
+            onStatusChange?("请在系统设置开启摄像头", false)
         @unknown default:
             onStatusChange?("摄像头不可用", false)
         }
@@ -231,9 +208,7 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
     func stop() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            if self.session.isRunning {
-                self.session.stopRunning()
-            }
+            if self.session.isRunning { self.session.stopRunning() }
             self.onStatusChange?("摄像头已暂停", false)
         }
     }
@@ -245,10 +220,8 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
                 guard self.configureSession() else { return }
                 self.isConfigured = true
             }
-            if !self.session.isRunning {
-                self.session.startRunning()
-            }
-            self.onStatusChange?("摄像头追踪中", true)
+            if !self.session.isRunning { self.session.startRunning() }
+            self.onStatusChange?("摄像头就绪", true)
         }
     }
     
@@ -259,7 +232,7 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
         guard let device = AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {
-            onStatusChange?("未找到可用摄像头", false)
+            onStatusChange?("未找到摄像头", false)
             return false
         }
         session.addInput(input)
@@ -270,7 +243,7 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
         output.setSampleBufferDelegate(self, queue: visionQueue)
         
         guard session.canAddOutput(output) else {
-            onStatusChange?("无法启动视频输出", false)
+            onStatusChange?("视频输出失败", false)
             return false
         }
         session.addOutput(output)
@@ -309,11 +282,7 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
             for range in format.videoSupportedFrameRateRanges {
                 let fps = min(range.maxFrameRate, 60.0)
                 var score = fps * 100.0
-                if w >= 640 && w <= 960 {
-                    score += 25.0
-                } else if w == 1280 {
-                    score += 10.0
-                }
+                if w >= 640 && w <= 960 { score += 25.0 }
                 if score > bestScore {
                     bestScore = score
                     bestFormat = format
@@ -327,8 +296,7 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
             try device.lockForConfiguration()
             device.activeFormat = bestFormat
             let cap60 = CMTime(value: 1, timescale: 60)
-            let clampedMin = CMTimeMaximum(cap60, bestRange.minFrameDuration)
-            let safeDuration = CMTimeMinimum(clampedMin, bestRange.maxFrameDuration)
+            let safeDuration = CMTimeMinimum(CMTimeMaximum(cap60, bestRange.minFrameDuration), bestRange.maxFrameDuration)
             device.activeVideoMinFrameDuration = safeDuration
             device.activeVideoMaxFrameDuration = safeDuration
             device.unlockForConfiguration()
@@ -349,13 +317,8 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
     
     private func runHandPoseDetection(pixelBuffer: CVPixelBuffer) {
         handPoseRequest.maximumHandCount = currentMaxHandCount()
-        
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-        do {
-            try handler.perform([handPoseRequest])
-        } catch {
-            return
-        }
+        do { try handler.perform([handPoseRequest]) } catch { return }
         
         let now = Date()
         let observations = handPoseRequest.results ?? []
@@ -380,15 +343,12 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
             
             var coreMap: [VNHumanHandPoseObservation.JointName: (pos: simd_double2, conf: Double)] = [:]
             for name in coreNames {
-                if let jc = ptWithConf(name, minConf: 0.12) {
-                    coreMap[name] = jc
-                }
+                if let jc = ptWithConf(name, minConf: 0.12) { coreMap[name] = jc }
             }
             
             let palm: simd_double2
             if coreMap.count >= 2 {
-                var wSum = 0.0
-                var pSum = simd_double2(0, 0)
+                var wSum = 0.0, pSum = simd_double2(0, 0)
                 for (_, jc) in coreMap {
                     let w = max(jc.conf, 0.12)
                     pSum += jc.pos * w
@@ -396,15 +356,12 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
                 }
                 palm = pSum / max(wSum, 1e-6)
             } else {
-                var wSum = 0.0
-                var pSum = simd_double2(0, 0)
-                var count = 0
+                var wSum = 0.0, pSum = simd_double2(0, 0), count = 0
                 for (_, p) in pts where p.confidence >= 0.14 {
                     let x = isConnectionMirrored ? Double(p.location.x) : (1.0 - Double(p.location.x))
                     let y = 1.0 - Double(p.location.y)
-                    let w = Double(p.confidence)
-                    pSum += simd_double2(x, y) * w
-                    wSum += w
+                    pSum += simd_double2(x, y) * Double(p.confidence)
+                    wSum += Double(p.confidence)
                     count += 1
                 }
                 guard count >= 2 else { continue }
@@ -412,73 +369,20 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
             }
             
             var scaleCues: [Double] = []
-            var palmLenCue: Double?
-            var palmWidthCue: Double?
-            
-            if let w = pt(.wrist), let m = pt(.middleMCP) {
-                let d = simd_length(m - w)
-                scaleCues.append(d)
-                palmLenCue = d
-            }
-            if let w = pt(.wrist), let idx = pt(.indexMCP) {
-                let d = simd_length(idx - w) * 1.04
-                scaleCues.append(d)
-                if palmLenCue == nil { palmLenCue = d }
-            }
-            if let idx = pt(.indexMCP), let lit = pt(.littleMCP) {
-                let d = simd_length(lit - idx) * 1.38
-                scaleCues.append(d)
-                palmWidthCue = d
-            }
-            if let idx = pt(.indexMCP), let rng = pt(.ringMCP) {
-                let d = simd_length(rng - idx) * 1.92
-                scaleCues.append(d)
-                if palmWidthCue == nil { palmWidthCue = d }
-            }
-            if let idx = pt(.indexMCP), let pip = pt(.indexPIP) {
-                scaleCues.append(simd_length(pip - idx) * 2.25)
-            }
-            if let mid = pt(.middleMCP), let pip = pt(.middlePIP) {
-                scaleCues.append(simd_length(pip - mid) * 2.10)
-            }
-            if let th0 = pt(.thumbCMC), let th1 = pt(.thumbMP) {
-                scaleCues.append(simd_length(th1 - th0) * 2.35)
-            }
+            if let w = pt(.wrist), let m = pt(.middleMCP) { scaleCues.append(simd_length(m - w)) }
+            if let w = pt(.wrist), let idx = pt(.indexMCP) { scaleCues.append(simd_length(idx - w) * 1.04) }
+            if let idx = pt(.indexMCP), let lit = pt(.littleMCP) { scaleCues.append(simd_length(lit - idx) * 1.38) }
+            if let idx = pt(.indexMCP), let pip = pt(.indexPIP) { scaleCues.append(simd_length(pip - idx) * 2.25) }
+            if let mid = pt(.middleMCP), let pip = pt(.middlePIP) { scaleCues.append(simd_length(pip - mid) * 2.10) }
             
             let rawScale = max(scaleCues.max() ?? 0.14, 0.045)
-            let tiltCompression: Double
-            if let l = palmLenCue, let w = palmWidthCue, max(l, w) > 0.02 {
-                tiltCompression = min(max(min(l, w) / max(l, w), 0.35), 1.0)
-            } else {
-                tiltCompression = 0.72
-            }
-            
-            let thumbPoint: (pos: simd_double2, factor: Double)? = {
-                if let t = pt(.thumbTip, minConf: 0.13) { return (t, 1.0) }
-                if let ip = pt(.thumbIP, minConf: 0.15) { return (ip, 0.84) }
-                return nil
-            }()
-            let indexPoint: (pos: simd_double2, factor: Double)? = {
-                if let i = pt(.indexTip, minConf: 0.13) { return (i, 1.0) }
-                if let dip = pt(.indexDIP, minConf: 0.15) { return (dip, 0.86) }
-                return nil
-            }()
-            let middlePoint: (pos: simd_double2, factor: Double)? = {
-                if let m = pt(.middleTip, minConf: 0.13) { return (m, 1.0) }
-                if let dip = pt(.middleDIP, minConf: 0.15) { return (dip, 0.86) }
-                return nil
-            }()
-            
+            let thumbPt = pt(.thumbTip, minConf: 0.13)
+            let indexPt = pt(.indexTip, minConf: 0.13)
+            let middlePt = pt(.middleTip, minConf: 0.13)
             let effectiveScale = runningHandScale.map { max(rawScale, $0 * 0.80) } ?? rawScale
             
-            let idxRatio: Double? = {
-                guard let t = thumbPoint, let i = indexPoint else { return nil }
-                return (simd_length(t.pos - i.pos) * t.factor * i.factor) / effectiveScale
-            }()
-            let midRatio: Double? = {
-                guard let t = thumbPoint, let m = middlePoint else { return nil }
-                return (simd_length(t.pos - m.pos) * t.factor * m.factor) / effectiveScale
-            }()
+            let idxRatio: Double? = (thumbPt != nil && indexPt != nil) ? (simd_length(thumbPt! - indexPt!) / effectiveScale) : nil
+            let midRatio: Double? = (thumbPt != nil && middlePt != nil) ? (simd_length(thumbPt! - middlePt!) / effectiveScale) : nil
             
             var jointMap: [VNHumanHandPoseObservation.JointName: CGPoint] = [:]
             if isPreviewEnabled() {
@@ -489,43 +393,21 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
                 }
             }
             
-            parsed.append(ParsedHand(
-                palm: palm,
-                scale: rawScale,
-                tiltCompression: tiltCompression,
-                indexRatio: idxRatio,
-                middleRatio: midRatio,
-                coreJoints: coreMap,
-                joints: jointMap
-            ))
+            parsed.append(ParsedHand(palm: palm, scale: rawScale, indexRatio: idxRatio, middleRatio: midRatio, coreJoints: coreMap, joints: jointMap))
         }
         
         guard !parsed.isEmpty else {
             if let lastPalm = lastPrimaryPalm, now.timeIntervalSince(lastHandDetectedTime) <= 0.22 {
                 onHandSample?(HandSample(
-                    hasPrimaryHand: true,
-                    isBridged: true,
-                    primaryPalm: lastPalm,
-                    primaryIndexRatio: lastValidIndexRatio,
-                    primaryMiddleRatio: lastValidMiddleRatio,
-                    palmTiltCompression: lastValidTilt,
-                    hasSecondaryHand: false,
-                    secondaryPalm: .zero,
-                    secondaryIndexRatio: 1.0,
-                    timestamp: now
+                    hasPrimaryHand: true, isBridged: true, primaryPalm: lastPalm,
+                    primaryIndexRatio: lastValidIndexRatio, primaryMiddleRatio: lastValidMiddleRatio,
+                    hasSecondaryHand: false, secondaryPalm: .zero, secondaryIndexRatio: 1.0, timestamp: now
                 ))
             } else {
                 onHandSample?(HandSample(
-                    hasPrimaryHand: false,
-                    isBridged: false,
-                    primaryPalm: .zero,
-                    primaryIndexRatio: 1.0,
-                    primaryMiddleRatio: 1.0,
-                    palmTiltCompression: 1.0,
-                    hasSecondaryHand: false,
-                    secondaryPalm: .zero,
-                    secondaryIndexRatio: 1.0,
-                    timestamp: now
+                    hasPrimaryHand: false, isBridged: false, primaryPalm: .zero,
+                    primaryIndexRatio: 1.0, primaryMiddleRatio: 1.0,
+                    hasSecondaryHand: false, secondaryPalm: .zero, secondaryIndexRatio: 1.0, timestamp: now
                 ))
                 if now.timeIntervalSince(lastHandDetectedTime) > 0.65 {
                     lastPrimaryPalm = nil
@@ -540,9 +422,7 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
         if parsed.count == 1 {
             primaryIndex = 0
         } else if let prev = lastPrimaryPalm {
-            let d0 = simd_length(parsed[0].palm - prev)
-            let d1 = simd_length(parsed[1].palm - prev)
-            primaryIndex = (d0 <= d1) ? 0 : 1
+            primaryIndex = simd_length(parsed[0].palm - prev) <= simd_length(parsed[1].palm - prev) ? 0 : 1
         } else {
             primaryIndex = parsed[0].scale >= parsed[1].scale ? 0 : 1
         }
@@ -552,44 +432,35 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
         
         var stablePalm = primary.palm
         if primary.coreJoints.count >= 2 && !lastCoreOffsets.isEmpty {
-            var estSum = simd_double2(0, 0)
-            var wSum = 0.0
+            var estSum = simd_double2(0, 0), wSum = 0.0
             for (name, jc) in primary.coreJoints {
-                if let knownOffset = lastCoreOffsets[name] {
+                if let known = lastCoreOffsets[name] {
                     let w = max(jc.conf, 0.15)
-                    estSum += (jc.pos - knownOffset) * w
+                    estSum += (jc.pos - known) * w
                     wSum += w
                 }
             }
             if wSum > 0.2 {
-                let offsetEst = estSum / wSum
                 let compWeight = primary.coreJoints.count >= 5 ? 0.25 : 0.72
-                stablePalm = primary.palm * (1.0 - compWeight) + offsetEst * compWeight
+                stablePalm = primary.palm * (1.0 - compWeight) + (estSum / wSum) * compWeight
             }
         }
         
-        if let prev = lastPrimaryPalm, now.timeIntervalSince(lastHandDetectedTime) < 0.20 {
-            let jumpDist = simd_length(stablePalm - prev)
-            if jumpDist > 0.24 {
-                if let cand = pendingJumpCandidate, simd_length(stablePalm - cand) < 0.10 {
-                    pendingJumpCandidate = nil
-                } else {
-                    pendingJumpCandidate = stablePalm
-                    stablePalm = prev
-                }
-            } else {
+        if let prev = lastPrimaryPalm, now.timeIntervalSince(lastHandDetectedTime) < 0.20, simd_length(stablePalm - prev) > 0.24 {
+            if let cand = pendingJumpCandidate, simd_length(stablePalm - cand) < 0.10 {
                 pendingJumpCandidate = nil
+            } else {
+                pendingJumpCandidate = stablePalm
+                stablePalm = prev
             }
+        } else {
+            pendingJumpCandidate = nil
         }
         
         if primary.coreJoints.count >= 4 {
             for (name, jc) in primary.coreJoints {
-                let curOffset = jc.pos - stablePalm
-                if let old = lastCoreOffsets[name] {
-                    lastCoreOffsets[name] = old * 0.82 + curOffset * 0.18
-                } else {
-                    lastCoreOffsets[name] = curOffset
-                }
+                let cur = jc.pos - stablePalm
+                lastCoreOffsets[name] = lastCoreOffsets[name].map { $0 * 0.82 + cur * 0.18 } ?? cur
             }
         }
         
@@ -600,111 +471,68 @@ nonisolated private final class HandCameraService: NSObject, AVCaptureVideoDataO
             runningHandScale = primary.scale
         }
         
-        let resolvedIdxRatio: Double
-        if let r = primary.indexRatio {
-            resolvedIdxRatio = r
-            lastValidIndexRatio = r
-            lastValidIndexTime = now
-        } else if now.timeIntervalSince(lastValidIndexTime) <= 0.19 {
-            resolvedIdxRatio = lastValidIndexRatio
-        } else {
-            resolvedIdxRatio = 0.85
-        }
+        let resolvedIdx: Double
+        if let r = primary.indexRatio { resolvedIdx = r; lastValidIndexRatio = r; lastValidIndexTime = now }
+        else if now.timeIntervalSince(lastValidIndexTime) <= 0.19 { resolvedIdx = lastValidIndexRatio }
+        else { resolvedIdx = 0.85 }
         
-        let resolvedMidRatio: Double
-        if let r = primary.middleRatio {
-            resolvedMidRatio = r
-            lastValidMiddleRatio = r
-            lastValidMiddleTime = now
-        } else if now.timeIntervalSince(lastValidMiddleTime) <= 0.19 {
-            resolvedMidRatio = lastValidMiddleRatio
-        } else {
-            resolvedMidRatio = 0.85
-        }
+        let resolvedMid: Double
+        if let r = primary.middleRatio { resolvedMid = r; lastValidMiddleRatio = r; lastValidMiddleTime = now }
+        else if now.timeIntervalSince(lastValidMiddleTime) <= 0.19 { resolvedMid = lastValidMiddleRatio }
+        else { resolvedMid = 0.85 }
         
         lastPrimaryPalm = stablePalm
-        lastValidTilt = primary.tiltCompression
         lastHandDetectedTime = now
         
         onHandSample?(HandSample(
-            hasPrimaryHand: true,
-            isBridged: false,
-            primaryPalm: stablePalm,
-            primaryIndexRatio: resolvedIdxRatio,
-            primaryMiddleRatio: resolvedMidRatio,
-            palmTiltCompression: primary.tiltCompression,
-            hasSecondaryHand: secondary != nil,
-            secondaryPalm: secondary?.palm ?? .zero,
-            secondaryIndexRatio: secondary?.indexRatio ?? 1.0,
-            timestamp: now
+            hasPrimaryHand: true, isBridged: false, primaryPalm: stablePalm,
+            primaryIndexRatio: resolvedIdx, primaryMiddleRatio: resolvedMid,
+            hasSecondaryHand: secondary != nil, secondaryPalm: secondary?.palm ?? .zero,
+            secondaryIndexRatio: secondary?.indexRatio ?? 1.0, timestamp: now
         ))
         
         emitPreviewIfNeeded(pixelBuffer: pixelBuffer, primary: primary, secondary: secondary, stabilizedPalm: stablePalm)
     }
     
-    private func emitPreviewIfNeeded(
-        pixelBuffer: CVPixelBuffer,
-        primary: ParsedHand?,
-        secondary: ParsedHand?,
-        stabilizedPalm: simd_double2?
-    ) {
+    private func emitPreviewIfNeeded(pixelBuffer: CVPixelBuffer, primary: ParsedHand?, secondary: ParsedHand?, stabilizedPalm: simd_double2?) {
         guard isPreviewEnabled(), let onPreviewFrame else { return }
         let nowSec = CFAbsoluteTimeGetCurrent()
         guard nowSec - lastPreviewEmitTime >= 0.05 else { return }
         lastPreviewEmitTime = nowSec
         
-        guard let cgImage = makePreviewCGImage(from: pixelBuffer, needsMirror: !isConnectionMirrored) else { return }
-        let palmPt = stabilizedPalm.map { CGPoint(x: $0.x, y: $0.y) }
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let extent = ciImage.extent
+        guard extent.width > 0, extent.height > 0 else { return }
+        let scale = min(480.0 / extent.width, 1.0)
+        var transformed = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        if !isConnectionMirrored {
+            transformed = transformed.transformed(by: CGAffineTransform(scaleX: -1, y: 1))
+        }
+        guard let cgImage = ciContext.createCGImage(transformed, from: transformed.extent) else { return }
+        
         onPreviewFrame(CameraPreviewFrame(
             image: cgImage,
             primaryJoints: primary?.joints ?? [:],
             secondaryJoints: secondary?.joints ?? [:],
-            primaryPalm: palmPt
+            primaryPalm: stabilizedPalm.map { CGPoint(x: $0.x, y: $0.y) }
         ))
-    }
-    
-    private func makePreviewCGImage(from pixelBuffer: CVPixelBuffer, needsMirror: Bool) -> CGImage? {
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let extent = ciImage.extent
-        guard extent.width > 0, extent.height > 0 else { return nil }
-        let targetWidth: CGFloat = 480
-        let scale = min(targetWidth / extent.width, 1.0)
-        var transformed = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        if needsMirror {
-            transformed = transformed.transformed(by: CGAffineTransform(scaleX: -1, y: 1))
-        }
-        return ciContext.createCGImage(transformed, from: transformed.extent)
     }
 }
 
-/// 本地持久化配置模型
 private struct SavedHandSettings: Codable {
-    var scrollEnabled: Bool?
     var scrollSpeed: Double?
     var invertScroll: Bool?
-    
-    var timeTravelEnabled: Bool?
-    var timeTravelMs: Double?
-    var sniperEnabled: Bool?
-    var sniperKeyRaw: String?
-    var sniperScale: Double?
-    var antiJitterEnabled: Bool?
     var smoothness: Double?
-    
+    var showHandCameraPreview: Bool?
     var handCalibrationPoints: [[Double]]?
     var handCenterPoint: [Double]?
     var handJitterPx: Double?
-    var handDoublePinchWindow: Double?
-    var handTwoHandZoomEnabled: Bool?
-    var showHandCameraPreview: Bool?
 }
 
-/// 1-Euro 自适应低通滤波器：慢动极稳、快动跟手
 private struct OneEuroFilter {
     var minCutoff: Double
     var beta: Double
     var dCutoff: Double = 1.0
-    
     private var prevX: Double?
     private var prevDx: Double = 0.0
     
@@ -715,16 +543,10 @@ private struct OneEuroFilter {
     
     mutating func filter(_ x: Double, dt: Double) -> Double {
         let safeDt = max(dt, 0.001)
-        guard let lastX = prevX else {
-            prevX = x
-            prevDx = 0.0
-            return x
-        }
-        
+        guard let lastX = prevX else { prevX = x; prevDx = 0.0; return x }
         let dx = (x - lastX) / safeDt
         let edX = lowPass(dx, prev: prevDx, alpha: alpha(cutoff: dCutoff, dt: safeDt))
         prevDx = edX
-        
         let cutoff = minCutoff + beta * abs(edX)
         let filtered = lowPass(x, prev: lastX, alpha: alpha(cutoff: cutoff, dt: safeDt))
         prevX = filtered
@@ -741,7 +563,6 @@ private struct OneEuroFilter {
     }
 }
 
-/// Vision 手势模式 2D 空间活动区透视标定 + 防抖基线
 private struct HandCalibration {
     let homography: simd_double3x3
     let baseOffsetUV: simd_double2
@@ -760,91 +581,63 @@ private struct HandCalibration {
     
     func withCenterAndJitter(measuredCenter: simd_double2, jitterPx: Double) -> HandCalibration {
         let mapped = mapRawUV(measuredCenter) ?? simd_double2(0.5, 0.5)
-        let offset = simd_double2(0.5, 0.5) - mapped
         return HandCalibration(
             homography: homography,
-            baseOffsetUV: offset,
+            baseOffsetUV: simd_double2(0.5, 0.5) - mapped,
             measuredJitterPx: min(max(jitterPx, 1.5), 22.0)
         )
     }
     
-    static func build(
-        from corners: [simd_double2],
-        measuredCenter: simd_double2? = nil,
-        jitterPx: Double = 4.5
-    ) -> HandCalibration? {
+    static func build(from corners: [simd_double2], measuredCenter: simd_double2? = nil, jitterPx: Double = 4.5) -> HandCalibration? {
         guard corners.count == 4 else { return nil }
-        
         let horizSpan = 0.5 * (simd_length(corners[3] - corners[0]) + simd_length(corners[2] - corners[1]))
         let vertSpan  = 0.5 * (simd_length(corners[1] - corners[0]) + simd_length(corners[2] - corners[3]))
         guard horizSpan > 0.045, vertSpan > 0.045 else { return nil }
-        
-        let dst = CalibrationCorner.allCases.map { $0.screenUV }
-        guard let H = HomographySolver.solve(src: corners, dst: dst) else { return nil }
-        
-        let base = HandCalibration(
-            homography: H,
-            baseOffsetUV: .zero,
-            measuredJitterPx: min(max(jitterPx, 1.5), 22.0)
-        )
-        if let center = measuredCenter {
-            return base.withCenterAndJitter(measuredCenter: center, jitterPx: jitterPx)
-        }
-        return base
+        guard let H = HomographySolver.solve(src: corners, dst: CalibrationCorner.allCases.map { $0.screenUV }) else { return nil }
+        let base = HandCalibration(homography: H, baseOffsetUV: .zero, measuredJitterPx: min(max(jitterPx, 1.5), 22.0))
+        return measuredCenter.map { base.withCenterAndJitter(measuredCenter: $0, jitterPx: jitterPx) } ?? base
     }
 }
 
-/// Vision Pro 隔空手势状态机（食指单击左键 / 双点右键 / 长按拖拽 · 中指上下滑动页面[光标跟随] · 双手缩放）
 private enum HandGestureState {
     case idle
     case indexPending(start: Date, lockedPoint: CGPoint?, startScreenPt: CGPoint)
     case indexDragging
     case waitIndexRelease
-    case middleScrolling(lastHandY: Double)
+    case middleScrolling
     case twoHandZooming(anchorDist: Double)
     case cooldown(until: Date)
 }
 
 @MainActor
 final class VisionHandMouseEngine: NSObject, ObservableObject {
-    // MARK: - 系统与摄像头状态
     @Published var isControlEnabled = false
     @Published var hasAccessibilityPermission = false
-    @Published var isGlobalEscReady = false
-    @Published var cameraStatusText = "未开启"
     @Published var isCameraRunning = false
+    @Published var cameraStatusText = "未开启"
     
-    // MARK: - 校准状态
     @Published var calibrationStage: CalibrationStage? = nil
     @Published var showFullscreenCalibration = false
     @Published var isHandCalibrated = false
-    @Published var currentJitterBaselinePx: Double = 0.0
     
-    // MARK: - 实时姿态与手势反馈
     @Published var previewUV: CGPoint = CGPoint(x: 0.5, y: 0.5)
-    @Published var isScrollingNow = false
-    @Published var scrollDirectionLabel = "居中"
-    @Published var isSniperActive = false
-    
     @Published var isHandDetected = false
-    @Published var isTwoHandsDetected = false
-    @Published var handCameraFPS: Int = 0
-    @Published var indexPinchCloseness: Double = 0.0
-    @Published var middlePinchCloseness: Double = 0.0
-    @Published var isIndexPinchingNow = false
-    @Published var isMiddlePinchingNow = false
-    @Published var liveIndexTriggerCloseness: Double = 0.80
-    @Published var liveMiddleTriggerCloseness: Double = 0.80
-    
     @Published var isHandDragging = false
     @Published var isHandScrolling = false
     @Published var isTwoHandZooming = false
-    @Published var handGestureBadge = "等待手势"
+    @Published var handGestureBadge = "等待手掌入镜"
+    @Published var lastActionText = "先将手放在镜头前完成一次校准"
     @Published var handCalibrationPreviewCorners: [CGPoint] = []
     
-    @Published var showHandCameraPreview: Bool = false {
+    @Published var showHandCameraPreview: Bool = true {
         didSet {
-            syncHandPreviewState()
+            handCamera.setPreviewEnabled(showHandCameraPreview)
+            if !showHandCameraPreview {
+                handPreviewImage = nil
+                handPreviewPrimaryJoints = [:]
+                handPreviewSecondaryJoints = [:]
+                handPreviewPalm = nil
+            }
             saveSettings()
         }
     }
@@ -853,49 +646,22 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
     @Published var handPreviewSecondaryJoints: [VNHumanHandPoseObservation.JointName: CGPoint] = [:]
     @Published var handPreviewPalm: CGPoint? = nil
     
-    @Published var lastActionText = "双击 Esc 开关 · 三击 Esc 居中"
-    @Published var leftClickCount = 0
-    @Published var rightClickCount = 0
-    
-    // MARK: - Vision 手势配置（捏合灵敏度固定默认 0% = 0.16）
-    let handPinchThreshold: Double = 0.16
-    @Published var handDoublePinchWindow: Double = 0.36 { didSet { saveSettings() } }
-    @Published var handTwoHandZoomEnabled: Bool = true {
-        didSet {
-            handCamera.setMaxHandCount(handTwoHandZoomEnabled ? 2 : 1)
-            saveSettings()
-        }
-    }
-    
-    // MARK: - 滚动参数
-    @Published var scrollEnabled: Bool = true { didSet { saveSettings() } }
+    // 核心设置
+    @Published var smoothness: Double = 0.55 { didSet { saveSettings() } }
     @Published var scrollSpeed: Double = 1.0 { didSet { saveSettings() } }
     @Published var invertScroll: Bool = false { didSet { saveSettings() } }
     
-    // MARK: - 精瞄与防抖参数
-    @Published var antiJitterEnabled: Bool = true { didSet { saveSettings() } }
-    @Published var timeTravelEnabled: Bool = true { didSet { saveSettings() } }
-    @Published var timeTravelMs: Double = 85.0 { didSet { saveSettings() } }
-    @Published var sniperEnabled: Bool = true { didSet { saveSettings() } }
-    @Published var sniperKey: SniperKey = .option { didSet { saveSettings() } }
-    @Published var sniperScale: Double = 0.22 { didSet { saveSettings() } }
-    @Published var smoothness: Double = 0.55 { didSet { saveSettings() } }
+    // 捏合阈值：真正碰到一起触发，拿开即松开
+    let handPinchThreshold: Double = 0.11
     
     var isCalibrating: Bool { calibrationStage != nil }
     var totalCalibrationSteps: Int { 5 }
     
-    private static func closeness(fromRatio ratio: Double) -> Double {
-        let maxOpen = 0.80
-        return min(max(1.0 - (ratio / maxOpen), 0.0), 1.0)
-    }
-    
-    // MARK: - 持久化存储
-    private let settingsKey = "visionhand.savedSettings.v1"
+    private let settingsKey = "visionhand.clean.v1"
     private var isSettingsLoaded = false
     private var savedHandCorners: [simd_double2] = []
     private var savedHandCenter: simd_double2?
     
-    // MARK: - 内部视觉与插值状态
     private let handCamera = HandCameraService()
     private var hasStartedEngine = false
     
@@ -903,10 +669,19 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
     private var handTargetPoint: CGPoint?
     private var handRenderedPoint: CGPoint?
     private var isHandCursorFrozen = false
-    private var handScrollPendingPixels: Double = 0.0
-    private var handScrollRemainder: Double = 0.0
-    private var fpsWindowStart: CFAbsoluteTime = 0
-    private var fpsFrameCount: Int = 0
+    
+    // 触控板级 120Hz 连续滑动状态（位移平滑跟随 + 原生阶段标记 + 惯性滑行）
+    private var scrollSmoothedPalm: simd_double2?
+    private var scrollRemainingY: Double = 0.0
+    private var scrollRemainingX: Double = 0.0
+    private var scrollFracY: Double = 0.0
+    private var scrollFracX: Double = 0.0
+    private var scrollReleaseVelY: Double = 0.0
+    private var scrollReleaseVelX: Double = 0.0
+    private var hasSentScrollBegan = false
+    private var isScrollMomentumActive = false
+    private var hasSentMomentumBegin = false
+    private var lastScrollTickTime: CFAbsoluteTime = 0
     
     private var handCalibration: HandCalibration?
     private var pendingHandCalibration: HandCalibration?
@@ -933,36 +708,24 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
     
     private var filterX = OneEuroFilter(minCutoff: 1.4, beta: 0.016)
     private var filterY = OneEuroFilter(minCutoff: 1.4, beta: 0.016)
-    
     private var stabilizedPoint: CGPoint?
     private var prevFilteredForSpeed: CGPoint?
     private var smoothedSpeedPxPerSec: Double = 0.0
-    
-    private struct CursorSample {
-        let time: Date
-        let point: CGPoint
-    }
-    private var cursorHistory: [CursorSample] = []
-    
     private var lastFilteredPoint: CGPoint?
-    private var prevRawScreenPoint: CGPoint?
-    private var sniperAnchorRaw: CGPoint?
-    private var sniperAnchorScreen: CGPoint?
-    private var sniperExitOffset: CGPoint = .zero
     
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var localKeyMonitor: Any?
     private var escPressCount = 0
     private var escActionTask: Task<Void, Never>?
-    private let escMultiPressWindow: TimeInterval = 0.48
     private var permissionTimer: Timer?
     
     override init() {
         super.init()
         loadSettings()
         isSettingsLoaded = true
-        syncCalibrationState()
+        if let cal = handCalibration { handExtraOffsetUV = cal.baseOffsetUV }
+        handCalibrationPreviewCorners = savedHandCorners.map { CGPoint(x: $0.x, y: $0.y) }
         configureCameraCallbacks()
         refreshAccessibilityStatus()
     }
@@ -975,9 +738,6 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
                 self.isCameraRunning = running
                 if !running {
                     self.isHandDetected = false
-                    self.isTwoHandsDetected = false
-                    self.handCameraFPS = 0
-                    self.clearHandPreviewBuffer()
                     self.releaseHandHoldIfNeeded()
                 }
             }
@@ -1000,198 +760,37 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
         }
     }
     
-    // MARK: - 120Hz 高频光标与滚轮插值循环
-    private func updateHandRenderLoopState() {
-        let shouldRun = hasStartedEngine && isControlEnabled && isHandCalibrated
-        if shouldRun {
-            startHandRenderLoopIfNeeded()
-        } else {
-            stopHandRenderLoop()
-        }
-    }
-    
-    private func startHandRenderLoopIfNeeded() {
-        guard handRenderTimer == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now(), repeating: .nanoseconds(8_333_333), leeway: .milliseconds(1))
-        timer.setEventHandler { [weak self] in
-            MainActor.assumeIsolated {
-                self?.tickHighRateHandLoop()
-            }
-        }
-        timer.resume()
-        handRenderTimer = timer
-    }
-    
-    private func stopHandRenderLoop() {
-        handRenderTimer?.cancel()
-        handRenderTimer = nil
-        handScrollPendingPixels = 0
-        handScrollRemainder = 0
-    }
-    
-    private func tickHighRateHandLoop() {
-        guard isControlEnabled, hasAccessibilityPermission else { return }
-        
-        if isHandScrolling && abs(handScrollPendingPixels) > 0.05 {
-            let chunk: Double
-            if abs(handScrollPendingPixels) < 0.8 {
-                chunk = handScrollPendingPixels
-            } else {
-                chunk = handScrollPendingPixels * 0.38
-            }
-            handScrollPendingPixels -= chunk
-            handScrollRemainder += chunk
-            let deltaInt = Int32(handScrollRemainder.rounded(.towardZero))
-            if deltaInt != 0 {
-                handScrollRemainder -= Double(deltaInt)
-                performSmoothScroll(pixelDeltaY: deltaInt)
-                scrollDirectionLabel = deltaInt < 0 ? "中指向下滑" : "中指向上滑"
-            }
-        }
-        
-        guard !isHandCursorFrozen, let target = handTargetPoint else { return }
-        
-        guard let current = handRenderedPoint else {
-            handRenderedPoint = target
-            lastFilteredPoint = target
-            moveCursorAbsolute(to: target)
-            return
-        }
-        
-        let dx = target.x - current.x
-        let dy = target.y - current.y
-        let dist = hypot(dx, dy)
-        guard dist > 0.2 else { return }
-        
-        let nextPt: CGPoint
-        if dist < 0.7 {
-            nextPt = target
-        } else {
-            let dt = 1.0 / 120.0
-            let speedGain = 44.0 - smoothness * 16.0
-            let alpha = 1.0 - exp(-speedGain * dt)
-            nextPt = CGPoint(
-                x: current.x + dx * alpha,
-                y: current.y + dy * alpha
-            )
-        }
-        
-        handRenderedPoint = nextPt
-        lastFilteredPoint = nextPt
-        moveCursorAbsolute(to: nextPt)
-    }
-    
-    private func syncHandPreviewState() {
-        handCamera.setPreviewEnabled(showHandCameraPreview)
-        if !showHandCameraPreview {
-            clearHandPreviewBuffer()
-        }
-    }
-    
-    private func clearHandPreviewBuffer() {
-        handPreviewImage = nil
-        handPreviewPrimaryJoints = [:]
-        handPreviewSecondaryJoints = [:]
-        handPreviewPalm = nil
-    }
-    
-    func requestCameraPermissionOrOpenSettings() {
-        let status = AVCaptureDevice.authorizationStatus(for: .video)
-        if status == .denied || status == .restricted {
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
-                NSWorkspace.shared.open(url)
-            }
-        } else {
-            handCamera.start()
-        }
-    }
-    
-    private func syncCalibrationState() {
-        if let cal = handCalibration {
-            handExtraOffsetUV = cal.baseOffsetUV
-            currentJitterBaselinePx = cal.measuredJitterPx
-        } else {
-            handExtraOffsetUV = .zero
-            currentJitterBaselinePx = 0
-        }
-        handCalibrationPreviewCorners = savedHandCorners.map { CGPoint(x: $0.x, y: $0.y) }
-    }
-    
-    // MARK: - 读取与保存设置
     private func loadSettings() {
         guard let data = UserDefaults.standard.data(forKey: settingsKey),
-              let saved = try? JSONDecoder().decode(SavedHandSettings.self, from: data) else {
-            return
-        }
-        
-        if let v = saved.scrollEnabled { scrollEnabled = v }
+              let saved = try? JSONDecoder().decode(SavedHandSettings.self, from: data) else { return }
         if let v = saved.scrollSpeed { scrollSpeed = v }
         if let v = saved.invertScroll { invertScroll = v }
-        
-        if let v = saved.antiJitterEnabled { antiJitterEnabled = v }
-        if let v = saved.timeTravelEnabled { timeTravelEnabled = v }
-        if let v = saved.timeTravelMs { timeTravelMs = v }
-        if let v = saved.sniperEnabled { sniperEnabled = v }
-        if let rawKey = saved.sniperKeyRaw, let key = SniperKey(rawValue: rawKey) { sniperKey = key }
-        if let v = saved.sniperScale { sniperScale = v }
         if let v = saved.smoothness { smoothness = v }
-        
-        if let v = saved.handDoublePinchWindow {
-            handDoublePinchWindow = min(max(v, 0.20), 0.55)
-        }
-        if let v = saved.handTwoHandZoomEnabled { handTwoHandZoomEnabled = v }
         if let v = saved.showHandCameraPreview { showHandCameraPreview = v }
-        
-        if let rawHand = saved.handCalibrationPoints, rawHand.count == 4 {
-            let pts = rawHand.compactMap(decodePoint2D)
-            let centerPt = saved.handCenterPoint.flatMap(decodePoint2D)
-            if pts.count == 4, let built = HandCalibration.build(
-                from: pts,
-                measuredCenter: centerPt,
-                jitterPx: saved.handJitterPx ?? 4.5
-            ) {
+        if let raw = saved.handCalibrationPoints, raw.count == 4 {
+            let pts = raw.compactMap { $0.count == 2 ? simd_double2($0[0], $0[1]) : nil }
+            let center = saved.handCenterPoint.flatMap { $0.count == 2 ? simd_double2($0[0], $0[1]) : nil }
+            if pts.count == 4, let built = HandCalibration.build(from: pts, measuredCenter: center, jitterPx: saved.handJitterPx ?? 4.5) {
                 savedHandCorners = pts
-                savedHandCenter = centerPt
+                savedHandCenter = center
                 handCalibration = built
                 isHandCalibrated = true
-                handCalibrationPreviewCorners = pts.map { CGPoint(x: $0.x, y: $0.y) }
-                lastActionText = "已恢复上次设置与校准 · 3×Esc 居中 · 2×启动"
+                lastActionText = "已加载上次校准 · 按「启动控制」或双击 Esc"
             }
         }
-    }
-    
-    private func decodePoint2D(_ arr: [Double]) -> simd_double2? {
-        guard arr.count == 2 else { return nil }
-        return simd_double2(arr[0], arr[1])
-    }
-    
-    private func encodePoint2D(_ p: simd_double2) -> [Double] {
-        [p.x, p.y]
     }
     
     private func saveSettings() {
         guard isSettingsLoaded else { return }
-        
         let payload = SavedHandSettings(
-            scrollEnabled: scrollEnabled,
             scrollSpeed: scrollSpeed,
             invertScroll: invertScroll,
-            timeTravelEnabled: timeTravelEnabled,
-            timeTravelMs: timeTravelMs,
-            sniperEnabled: sniperEnabled,
-            sniperKeyRaw: sniperKey.rawValue,
-            sniperScale: sniperScale,
-            antiJitterEnabled: antiJitterEnabled,
             smoothness: smoothness,
-            handCalibrationPoints: savedHandCorners.count == 4 ? savedHandCorners.map(encodePoint2D) : nil,
-            handCenterPoint: savedHandCenter.map(encodePoint2D),
-            handJitterPx: handCalibration?.measuredJitterPx,
-            handDoublePinchWindow: handDoublePinchWindow,
-            handTwoHandZoomEnabled: handTwoHandZoomEnabled,
-            showHandCameraPreview: showHandCameraPreview
+            showHandCameraPreview: showHandCameraPreview,
+            handCalibrationPoints: savedHandCorners.count == 4 ? savedHandCorners.map { [$0.x, $0.y] } : nil,
+            handCenterPoint: savedHandCenter.map { [$0.x, $0.y] },
+            handJitterPx: handCalibration?.measuredJitterPx
         )
-        
         if let data = try? JSONEncoder().encode(payload) {
             UserDefaults.standard.set(data, forKey: settingsKey)
         }
@@ -1202,9 +801,8 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
         refreshAccessibilityStatus()
         installLocalFallbackMonitor()
         installGlobalEventTapIfPossible()
-        
-        handCamera.setMaxHandCount(handTwoHandZoomEnabled ? 2 : 1)
-        syncHandPreviewState()
+        handCamera.setMaxHandCount(2)
+        handCamera.setPreviewEnabled(showHandCameraPreview)
         handCamera.start()
         updateHandRenderLoopState()
         
@@ -1231,47 +829,142 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
         escActionTask?.cancel()
         permissionTimer?.invalidate()
         tearDownEventTap()
-        if let localKeyMonitor {
-            NSEvent.removeMonitor(localKeyMonitor)
-            self.localKeyMonitor = nil
+        if let localKeyMonitor { NSEvent.removeMonitor(localKeyMonitor); self.localKeyMonitor = nil }
+    }
+    
+    private func updateHandRenderLoopState() {
+        if hasStartedEngine && isControlEnabled && isHandCalibrated {
+            startHandRenderLoopIfNeeded()
+        } else {
+            stopHandRenderLoop()
         }
     }
     
-    // MARK: - Vision 手势样本处理（食指单击左 / 双点右 / 长按拖拽 · 中指上下滑页 · 120Hz 插值）
-    private func processHandSample(_ sample: HandSample) {
-        let now = sample.timestamp
+    private func startHandRenderLoopIfNeeded() {
+        guard handRenderTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .nanoseconds(8_333_333), leeway: .milliseconds(1))
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.tickHighRateHandLoop() }
+        }
+        timer.resume()
+        handRenderTimer = timer
+    }
+    
+    private func stopHandRenderLoop() {
+        handRenderTimer?.cancel()
+        handRenderTimer = nil
+        resetScrollState(sendEndIfNeeded: false)
+    }
+    
+    private func resetScrollState(sendEndIfNeeded: Bool) {
+        if sendEndIfNeeded && hasSentScrollBegan {
+            postTrackpadScroll(pixelDeltaY: 0, pixelDeltaX: 0, scrollPhase: 4, momentumPhase: 0)
+        }
+        if sendEndIfNeeded && hasSentMomentumBegin {
+            postTrackpadScroll(pixelDeltaY: 0, pixelDeltaX: 0, scrollPhase: 0, momentumPhase: 3)
+        }
+        scrollSmoothedPalm = nil
+        scrollRemainingY = 0; scrollRemainingX = 0
+        scrollFracY = 0; scrollFracX = 0
+        scrollReleaseVelY = 0; scrollReleaseVelX = 0
+        hasSentScrollBegan = false
+        isScrollMomentumActive = false
+        hasSentMomentumBegin = false
+        lastScrollTickTime = 0
+    }
+    
+    private func stopScrollMomentumIfNeeded() {
+        if hasSentMomentumBegin {
+            postTrackpadScroll(pixelDeltaY: 0, pixelDeltaX: 0, scrollPhase: 0, momentumPhase: 3)
+            hasSentMomentumBegin = false
+        }
+        isScrollMomentumActive = false
+        scrollReleaseVelY = 0; scrollReleaseVelX = 0
+        scrollFracY = 0; scrollFracX = 0
+    }
+    
+    private func tickHighRateHandLoop() {
+        guard isControlEnabled, hasAccessibilityPermission else { return }
         
         let nowSec = CFAbsoluteTimeGetCurrent()
-        if fpsWindowStart == 0 {
-            fpsWindowStart = nowSec
-            fpsFrameCount = 1
-        } else {
-            fpsFrameCount += 1
-            let elapsed = nowSec - fpsWindowStart
-            if elapsed >= 0.75 {
-                handCameraFPS = Int((Double(fpsFrameCount) / elapsed).rounded())
-                fpsWindowStart = nowSec
-                fpsFrameCount = 0
+        let tickDt = lastScrollTickTime > 0 ? min(max(nowSec - lastScrollTickTime, 0.002), 0.03) : (1.0 / 120.0)
+        lastScrollTickTime = nowSec
+        
+        // 120Hz 触控板级连续滑动：位移平滑追赶 + 松手惯性
+        if isHandScrolling {
+            let followAlpha = 1.0 - exp(-18.0 * tickDt)
+            let stepY = scrollRemainingY * followAlpha
+            let stepX = scrollRemainingX * followAlpha
+            scrollRemainingY -= stepY
+            scrollRemainingX -= stepX
+            
+            scrollFracY += stepY
+            scrollFracX += stepX
+            let dyInt = Int32(scrollFracY.rounded(.towardZero))
+            let dxInt = Int32(scrollFracX.rounded(.towardZero))
+            if dyInt != 0 || dxInt != 0 {
+                scrollFracY -= Double(dyInt)
+                scrollFracX -= Double(dxInt)
+                if !hasSentScrollBegan {
+                    postTrackpadScroll(pixelDeltaY: 0, pixelDeltaX: 0, scrollPhase: 1, momentumPhase: 0)
+                    hasSentScrollBegan = true
+                }
+                postTrackpadScroll(pixelDeltaY: dyInt, pixelDeltaX: dxInt, scrollPhase: 2, momentumPhase: 0)
+            }
+        } else if isScrollMomentumActive {
+            if hypot(scrollReleaseVelY, scrollReleaseVelX) > 25.0 {
+                scrollFracY += scrollReleaseVelY * tickDt
+                scrollFracX += scrollReleaseVelX * tickDt
+                let dyInt = Int32(scrollFracY.rounded(.towardZero))
+                let dxInt = Int32(scrollFracX.rounded(.towardZero))
+                if dyInt != 0 || dxInt != 0 {
+                    scrollFracY -= Double(dyInt)
+                    scrollFracX -= Double(dxInt)
+                    let mPhase: Int64 = hasSentMomentumBegin ? 2 : 1
+                    hasSentMomentumBegin = true
+                    postTrackpadScroll(pixelDeltaY: dyInt, pixelDeltaX: dxInt, scrollPhase: 0, momentumPhase: mPhase)
+                }
+                let decay = exp(-4.2 * tickDt)
+                scrollReleaseVelY *= decay
+                scrollReleaseVelX *= decay
+            } else {
+                stopScrollMomentumIfNeeded()
             }
         }
         
-        let dt: Double
-        if let last = lastHandTimestamp {
-            dt = min(max(now.timeIntervalSince(last), 0.008), 0.08)
-        } else {
-            dt = 0.033
+        guard !isHandCursorFrozen, let target = handTargetPoint else { return }
+        guard let current = handRenderedPoint else {
+            handRenderedPoint = target
+            lastFilteredPoint = target
+            moveCursorAbsolute(to: target)
+            return
         }
+        
+        let dx = target.x - current.x
+        let dy = target.y - current.y
+        let dist = hypot(dx, dy)
+        guard dist > 0.2 else { return }
+        
+        let nextPt: CGPoint
+        if dist < 0.7 {
+            nextPt = target
+        } else {
+            let alpha = 1.0 - exp(-(44.0 - smoothness * 16.0) / 120.0)
+            nextPt = CGPoint(x: current.x + dx * alpha, y: current.y + dy * alpha)
+        }
+        handRenderedPoint = nextPt
+        lastFilteredPoint = nextPt
+        moveCursorAbsolute(to: nextPt)
+    }
+    
+    private func processHandSample(_ sample: HandSample) {
+        let now = sample.timestamp
+        let dt = lastHandTimestamp.map { min(max(now.timeIntervalSince($0), 0.008), 0.08) } ?? 0.033
         lastHandTimestamp = now
         
         guard sample.hasPrimaryHand else {
             isHandDetected = false
-            isTwoHandsDetected = false
-            indexPinchCloseness = 0
-            middlePinchCloseness = 0
-            isIndexPinchingNow = false
-            isMiddlePinchingNow = false
-            liveIndexTriggerCloseness = Self.closeness(fromRatio: handPinchThreshold)
-            liveMiddleTriggerCloseness = Self.closeness(fromRatio: handPinchThreshold)
             if now.timeIntervalSince(lastHandSeenAt) > 0.35 {
                 releaseHandHoldIfNeeded()
                 handGestureState = .idle
@@ -1281,9 +974,7 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
         }
         
         isHandDetected = true
-        isTwoHandsDetected = sample.hasSecondaryHand
         lastHandSeenAt = now
-        
         if !sample.isBridged {
             recentHandPoints.append(sample.primaryPalm)
             if recentHandPoints.count > 8 { recentHandPoints.removeFirst() }
@@ -1295,9 +986,6 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
         smoothedIndexRatio = smoothIdx
         smoothedMiddleRatio = smoothMid
         
-        indexPinchCloseness = Self.closeness(fromRatio: smoothIdx)
-        middlePinchCloseness = Self.closeness(fromRatio: smoothMid)
-        
         let smoothSecIdx: Double
         if sample.hasSecondaryHand {
             smoothSecIdx = smoothedSecondaryIndexRatio.map { $0 * (1 - ratioAlpha) + sample.secondaryIndexRatio * ratioAlpha } ?? sample.secondaryIndexRatio
@@ -1307,93 +995,51 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
             smoothSecIdx = 1.0
         }
         
-        let tiltSlack = max(0.0, (0.88 - sample.palmTiltCompression)) * 0.12
-        let baseCloseThresh = min(handPinchThreshold + min(tiltSlack, 0.055), 0.24)
-        let indexCloseThresh = awaitingSecondIndexPinch ? (baseCloseThresh + 0.045) : baseCloseThresh
-        let indexReleaseThresh = min(baseCloseThresh + 0.055, 0.34)
-        let middleReleaseThresh = min(baseCloseThresh + 0.075, 0.38)
+        // 碰到即触发，拿开即松开
+        let baseCloseThresh = handPinchThreshold
+        let indexCloseThresh = awaitingSecondIndexPinch ? (baseCloseThresh + 0.02) : baseCloseThresh
+        let indexReleaseThresh = baseCloseThresh + 0.03
+        let middleReleaseThresh = baseCloseThresh + 0.035
         
-        if indexPinchActive {
-            if smoothIdx >= indexReleaseThresh { indexPinchActive = false }
-        } else {
-            if smoothIdx <= indexCloseThresh { indexPinchActive = true }
-        }
-        
-        if middlePinchActive {
-            if smoothMid >= middleReleaseThresh { middlePinchActive = false }
-        } else {
-            if smoothMid <= baseCloseThresh { middlePinchActive = true }
-        }
-        
-        if sample.hasSecondaryHand {
-            if secondaryPinchActive {
-                if smoothSecIdx >= middleReleaseThresh { secondaryPinchActive = false }
-            } else {
-                if smoothSecIdx <= baseCloseThresh { secondaryPinchActive = true }
-            }
-        } else {
-            secondaryPinchActive = false
-        }
-        
-        isIndexPinchingNow = indexPinchActive
-        isMiddlePinchingNow = middlePinchActive
-        liveIndexTriggerCloseness = Self.closeness(fromRatio: indexPinchActive ? indexReleaseThresh : indexCloseThresh)
-        liveMiddleTriggerCloseness = Self.closeness(fromRatio: middlePinchActive ? middleReleaseThresh : baseCloseThresh)
+        indexPinchActive = indexPinchActive ? (smoothIdx < indexReleaseThresh) : (smoothIdx <= indexCloseThresh)
+        middlePinchActive = middlePinchActive ? (smoothMid < middleReleaseThresh) : (smoothMid <= baseCloseThresh)
+        secondaryPinchActive = sample.hasSecondaryHand
+            ? (secondaryPinchActive ? (smoothSecIdx < middleReleaseThresh) : (smoothSecIdx <= baseCloseThresh))
+            : false
         
         if let stage = calibrationStage {
             if case .centerSampling = stage, let start = centerSamplingStart {
-                if !sample.isBridged {
-                    centerHandSamples.append(sample.primaryPalm)
-                }
+                if !sample.isBridged { centerHandSamples.append(sample.primaryPalm) }
                 let elapsed = Date().timeIntervalSince(start)
-                let progress = min(max(elapsed / centerSamplingDuration, 0.0), 1.0)
-                calibrationStage = .centerSampling(progress)
-                if elapsed >= centerSamplingDuration {
-                    finishHandCenterAndJitterSampling()
-                }
+                calibrationStage = .centerSampling(min(max(elapsed / centerSamplingDuration, 0), 1))
+                if elapsed >= centerSamplingDuration { finishHandCenterAndJitterSampling() }
             }
             return
         }
         
         guard let cal = handCalibration,
-              let mappedUV = cal.mapToScreenUV(sample.primaryPalm, extraOffsetUV: handExtraOffsetUV) else {
-            return
-        }
+              let mappedUV = cal.mapToScreenUV(sample.primaryPalm, extraOffsetUV: handExtraOffsetUV) else { return }
         
-        let clampedU = min(max(mappedUV.x, 0.0), 1.0)
-        let clampedV = min(max(mappedUV.y, 0.0), 1.0)
         let bounds = CGDisplayBounds(CGMainDisplayID())
         let rawScreen = CGPoint(
-            x: bounds.minX + clampedU * (bounds.width - 1),
-            y: bounds.minY + clampedV * (bounds.height - 1)
+            x: bounds.minX + min(max(mappedUV.x, 0), 1) * (bounds.width - 1),
+            y: bounds.minY + min(max(mappedUV.y, 0), 1) * (bounds.height - 1)
         )
         
-        let finalPt = applyCursorStabilization(
-            rawScreen: rawScreen,
-            bounds: bounds,
-            dt: dt,
-            measuredJitterPx: cal.measuredJitterPx
+        let finalPt = applyCursorStabilization(rawScreen: rawScreen, dt: dt, measuredJitterPx: cal.measuredJitterPx)
+        previewUV = CGPoint(
+            x: min(max((finalPt.x - bounds.minX) / max(bounds.width - 1, 1), 0), 1),
+            y: min(max((finalPt.y - bounds.minY) / max(bounds.height - 1, 1), 0), 1)
         )
-        
-        let normU = min(max((finalPt.x - bounds.minX) / max(bounds.width - 1, 1), 0.0), 1.0)
-        let normV = min(max((finalPt.y - bounds.minY) / max(bounds.height - 1, 1), 0.0), 1.0)
-        previewUV = CGPoint(x: normU, y: normV)
         
         guard isControlEnabled, hasAccessibilityPermission else {
             releaseHandHoldIfNeeded()
             handGestureState = .idle
-            handGestureBadge = indexPinchActive ? "食指已触碰（未启动）" : (middlePinchActive ? "中指已触碰（未启动）" : "手掌追踪中")
+            handGestureBadge = indexPinchActive ? "食指已捏合" : (middlePinchActive ? "中指已捏合" : "已识别手掌")
             return
         }
         
-        let freezeCursor = updateHandGestureStateMachine(
-            now: now,
-            sample: sample,
-            currentScreenPt: finalPt,
-            idxRatio: smoothIdx,
-            midRatio: smoothMid
-        )
-        
+        let freezeCursor = updateHandGestureStateMachine(now: now, dt: dt, sample: sample, currentScreenPt: finalPt, idxRatio: smoothIdx, midRatio: smoothMid)
         isHandCursorFrozen = freezeCursor
         if !freezeCursor {
             handTargetPoint = finalPt
@@ -1402,105 +1048,73 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
                 lastFilteredPoint = finalPt
                 moveCursorAbsolute(to: finalPt)
             }
-            
-            cursorHistory.append(CursorSample(time: now, point: finalPt))
-            let cutoffTime = now.addingTimeInterval(-0.35)
-            while let first = cursorHistory.first, first.time < cutoffTime {
-                cursorHistory.removeFirst()
-            }
         }
     }
     
-    private func updateHandGestureStateMachine(
-        now: Date,
-        sample: HandSample,
-        currentScreenPt: CGPoint,
-        idxRatio: Double,
-        midRatio: Double
-    ) -> Bool {
-        let dragPromoteDelay: TimeInterval = 0.24
-        let dragMoveMinDelay: TimeInterval = 0.14
-        let dragMoveThresholdPx: Double = 32.0
-        let cooldownSec: TimeInterval = 0.12
-        
-        if handTwoHandZoomEnabled && sample.hasSecondaryHand && indexPinchActive && secondaryPinchActive {
+    private func updateHandGestureStateMachine(now: Date, dt: Double, sample: HandSample, currentScreenPt: CGPoint, idxRatio: Double, midRatio: Double) -> Bool {
+        if sample.hasSecondaryHand && indexPinchActive && secondaryPinchActive {
             cancelPendingHandLeftClick()
             let handDist = simd_length(sample.primaryPalm - sample.secondaryPalm)
-            switch handGestureState {
-            case .twoHandZooming(let anchorDist):
+            if case .twoHandZooming(let anchorDist) = handGestureState {
                 let delta = handDist - anchorDist
-                let zoomStep = 0.055
-                if abs(delta) >= zoomStep {
-                    let zoomIn = delta > 0
-                    performZoomShortcut(zoomIn: zoomIn)
-                    lastActionText = zoomIn ? "双手食指拉远 → 放大视图 (⌘+)" : "双手食指聚拢 → 缩小视图 (⌘-)"
+                if abs(delta) >= 0.055 {
+                    performZoomShortcut(zoomIn: delta > 0)
+                    lastActionText = delta > 0 ? "双手拉远 → 放大" : "双手聚拢 → 缩小"
                     handGestureState = .twoHandZooming(anchorDist: handDist)
                 }
-            default:
+            } else {
                 releaseHandHoldIfNeeded()
                 isTwoHandZooming = true
                 handGestureBadge = "双手缩放中"
                 handGestureState = .twoHandZooming(anchorDist: handDist)
-                lastActionText = "双手食指触碰 → 拉远放大 / 聚拢缩小"
             }
             return true
         } else if case .twoHandZooming = handGestureState {
             isTwoHandZooming = false
             handGestureBadge = "就绪"
-            handGestureState = .cooldown(until: now.addingTimeInterval(0.20))
+            handGestureState = .cooldown(until: now.addingTimeInterval(0.18))
             return false
         }
         
         switch handGestureState {
         case .cooldown(let until):
-            handGestureBadge = "就绪"
-            if now >= until && !indexPinchActive && !middlePinchActive {
-                handGestureState = .idle
-            }
+            if now >= until && !indexPinchActive && !middlePinchActive { handGestureState = .idle }
             return false
             
         case .waitIndexRelease:
-            if !indexPinchActive {
-                handGestureBadge = "就绪"
-                handGestureState = .cooldown(until: now.addingTimeInterval(cooldownSec))
-            }
+            if !indexPinchActive { handGestureState = .cooldown(until: now.addingTimeInterval(0.10)) }
             return true
             
         case .idle:
-            if !awaitingSecondIndexPinch {
-                handGestureBadge = "指向中"
-            }
-            
+            if !awaitingSecondIndexPinch { handGestureBadge = "移动光标" }
             let wantsIndex = indexPinchActive && (awaitingSecondIndexPinch || !middlePinchActive || idxRatio <= midRatio)
-            let wantsMiddle = middlePinchActive && !indexPinchActive && !awaitingSecondIndexPinch && scrollEnabled
+            let wantsMiddle = middlePinchActive && !indexPinchActive && !awaitingSecondIndexPinch
             
             if wantsIndex {
+                stopScrollMomentumIfNeeded()
                 if awaitingSecondIndexPinch {
-                    let rightPt = pendingFirstPinchPoint ?? resolveTimeTravelPoint(at: now)
+                    let pt = pendingFirstPinchPoint ?? lastFilteredPoint
                     cancelPendingHandLeftClick()
-                    fireHandClick(right: true, at: rightPt)
-                    handGestureBadge = "右键单击"
+                    fireHandClick(right: true, at: pt)
+                    handGestureBadge = "右键点击"
                     handGestureState = .waitIndexRelease
                     return true
                 }
-                
-                let locked = resolveTimeTravelPoint(at: now)
-                handGestureState = .indexPending(
-                    start: now,
-                    lockedPoint: locked,
-                    startScreenPt: currentScreenPt
-                )
-                handGestureBadge = "食指触碰"
+                handGestureState = .indexPending(start: now, lockedPoint: lastFilteredPoint, startScreenPt: currentScreenPt)
+                handGestureBadge = "食指按下"
                 return true
             } else if wantsMiddle {
                 cancelPendingHandLeftClick()
+                stopScrollMomentumIfNeeded()
                 isHandScrolling = true
-                isScrollingNow = true
-                handScrollPendingPixels = 0
-                handScrollRemainder = 0
-                handGestureBadge = "中指滑动中"
-                handGestureState = .middleScrolling(lastHandY: sample.primaryPalm.y)
-                lastActionText = "中指触碰 → 上下滑动页面（光标跟随移动）"
+                scrollSmoothedPalm = sample.primaryPalm
+                scrollRemainingY = 0; scrollRemainingX = 0
+                scrollFracY = 0; scrollFracX = 0
+                scrollReleaseVelY = 0; scrollReleaseVelX = 0
+                hasSentScrollBegan = false
+                handGestureBadge = "中指滑动中（上下/左右）"
+                handGestureState = .middleScrolling
+                lastActionText = "中指捏住移动即可上下、左右滑动页面"
                 return false
             }
             return false
@@ -1508,32 +1122,23 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
         case .indexPending(let start, let lockedPt, let startScr):
             let elapsed = now.timeIntervalSince(start)
             let movedPx = hypot(currentScreenPt.x - startScr.x, currentScreenPt.y - startScr.y)
-            
             if !indexPinchActive {
                 schedulePendingHandLeftClick(at: lockedPt)
                 handGestureState = .idle
                 return false
             }
-            
-            let shouldPromoteToDrag = (elapsed >= dragPromoteDelay)
-                || (elapsed >= dragMoveMinDelay && movedPx >= dragMoveThresholdPx)
-            
-            if shouldPromoteToDrag {
+            if elapsed >= 0.24 || (elapsed >= 0.14 && movedPx >= 32.0) {
                 cancelPendingHandLeftClick()
                 isHandDragging = true
-                handGestureBadge = "长按拖拽中"
+                handGestureBadge = "拖拽中"
                 handGestureState = .indexDragging
-                leftClickCount += 1
                 let downPt = lockedPt ?? currentScreenPt
                 moveCursorRaw(to: downPt, draggingLeft: false)
-                lastFilteredPoint = downPt
-                stabilizedPoint = downPt
-                handTargetPoint = downPt
-                handRenderedPoint = downPt
-                filterX.reset(to: downPt.x)
-                filterY.reset(to: downPt.y)
-                postMouseButton(right: false, down: true, at: downPt, clickState: 1)
-                lastActionText = "食指长按 → 拖拽滑动中（松开即放下）"
+                lastFilteredPoint = downPt; stabilizedPoint = downPt
+                handTargetPoint = downPt; handRenderedPoint = downPt
+                filterX.reset(to: downPt.x); filterY.reset(to: downPt.y)
+                postMouseButton(right: false, down: true, at: downPt)
+                lastActionText = "长按拖拽中，松开手指放下"
                 return false
             }
             return true
@@ -1542,35 +1147,61 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
             if !indexPinchActive {
                 isHandDragging = false
                 handGestureBadge = "就绪"
-                postMouseButton(right: false, down: false, at: lastFilteredPoint, clickState: 1)
-                lastActionText = "食指松开 → 拖拽放下"
-                handGestureState = .cooldown(until: now.addingTimeInterval(cooldownSec))
+                postMouseButton(right: false, down: false, at: lastFilteredPoint)
+                lastActionText = "已放下"
+                handGestureState = .cooldown(until: now.addingTimeInterval(0.10))
             }
             return false
             
-        case .middleScrolling(let lastHandY):
+        case .middleScrolling:
             if !middlePinchActive {
                 isHandScrolling = false
-                isScrollingNow = false
-                scrollDirectionLabel = "居中"
-                handScrollPendingPixels = 0
-                handScrollRemainder = 0
+                scrollSmoothedPalm = nil
+                if hasSentScrollBegan {
+                    postTrackpadScroll(pixelDeltaY: 0, pixelDeltaX: 0, scrollPhase: 4, momentumPhase: 0)
+                    hasSentScrollBegan = false
+                }
+                if hypot(scrollReleaseVelY, scrollReleaseVelX) > 140.0 {
+                    isScrollMomentumActive = true
+                    hasSentMomentumBegin = false
+                } else {
+                    scrollReleaseVelY = 0; scrollReleaseVelX = 0
+                    scrollRemainingY = 0; scrollRemainingX = 0
+                }
                 handGestureBadge = "就绪"
-                lastActionText = "中指松开 → 结束滑动"
-                handGestureState = .cooldown(until: now.addingTimeInterval(cooldownSec))
+                lastActionText = "结束滑动"
+                handGestureState = .cooldown(until: now.addingTimeInterval(0.10))
                 return false
             }
             
-            let dy = sample.primaryPalm.y - lastHandY
-            if abs(dy) > 0.0014 {
-                let sign: Double = invertScroll ? -1.0 : 1.0
-                let speedBoost = 1.0 + min(abs(dy) * 16.0, 1.5)
-                let pixels = dy * 1500.0 * speedBoost * scrollSpeed * sign
-                handScrollPendingPixels += pixels
-            }
-            handGestureState = .middleScrolling(lastHandY: sample.primaryPalm.y)
-            return false
+            let prev = scrollSmoothedPalm ?? sample.primaryPalm
+            let palmAlpha = 0.55
+            let filteredPalm = prev * (1.0 - palmAlpha) + sample.primaryPalm * palmAlpha
+            scrollSmoothedPalm = filteredPalm
             
+            var dy = filteredPalm.y - prev.y
+            var dx = filteredPalm.x - prev.x
+            
+            // 软主轴防抖：竖滑时压掉轻微横晃，横滑时压掉轻微竖晃
+            let absY = abs(dy), absX = abs(dx)
+            if absY > absX * 2.8 { dx = 0 }
+            else if absX > absY * 2.8 { dy = 0 }
+            
+            let sign: Double = invertScroll ? -1.0 : 1.0
+            let gain = 1850.0 * scrollSpeed * sign
+            let deltaPxY = dy * gain
+            let deltaPxX = dx * gain
+            
+            scrollRemainingY += deltaPxY
+            scrollRemainingX += deltaPxX
+            
+            let safeDt = max(dt, 0.012)
+            let instVelY = max(-3200.0, min(3200.0, deltaPxY / safeDt))
+            let instVelX = max(-3200.0, min(3200.0, deltaPxX / safeDt))
+            scrollReleaseVelY = scrollReleaseVelY * 0.65 + instVelY * 0.35
+            scrollReleaseVelX = scrollReleaseVelX * 0.65 + instVelX * 0.35
+            
+            return false
         case .twoHandZooming:
             return true
         }
@@ -1580,19 +1211,16 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
         pendingHandLeftClickTask?.cancel()
         awaitingSecondIndexPinch = true
         pendingFirstPinchPoint = lockedPt
-        handGestureBadge = "再触一下右键…"
-        lastActionText = "食指第 1 触（再触右键，停顿左键）"
-        
-        let waitNs = UInt64(handDoublePinchWindow * 1_000_000_000)
+        handGestureBadge = "再捏一次右键"
         pendingHandLeftClickTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: waitNs)
+            try? await Task.sleep(nanoseconds: 340_000_000)
             guard let self, !Task.isCancelled else { return }
-            let clickPt = self.pendingFirstPinchPoint
+            let pt = self.pendingFirstPinchPoint
             self.awaitingSecondIndexPinch = false
             self.pendingFirstPinchPoint = nil
             if self.isControlEnabled {
-                self.fireHandClick(right: false, at: clickPt)
-                self.handGestureBadge = "左键单击"
+                self.fireHandClick(right: false, at: pt)
+                self.handGestureBadge = "左键点击"
             }
         }
     }
@@ -1608,24 +1236,12 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
         let loc = point ?? lastFilteredPoint ?? CGEvent(source: nil)?.location
         if let pt = loc {
             moveCursorRaw(to: pt, draggingLeft: false)
-            handTargetPoint = pt
-            handRenderedPoint = pt
-            lastFilteredPoint = pt
+            handTargetPoint = pt; handRenderedPoint = pt; lastFilteredPoint = pt
         }
-        if right {
-            rightClickCount += 1
-            lastActionText = "食指双点 → 右键单击"
-            postMouseButton(right: true, down: true, at: loc, clickState: 1)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
-                self?.postMouseButton(right: true, down: false, at: loc, clickState: 1)
-            }
-        } else {
-            leftClickCount += 1
-            lastActionText = "食指轻触 → 左键单击"
-            postMouseButton(right: false, down: true, at: loc, clickState: 1)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
-                self?.postMouseButton(right: false, down: false, at: loc, clickState: 1)
-            }
+        lastActionText = right ? "已触发右键点击" : "已触发左键点击"
+        postMouseButton(right: right, down: true, at: loc)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+            self?.postMouseButton(right: right, down: false, at: loc)
         }
     }
     
@@ -1633,12 +1249,10 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
         guard hasAccessibilityPermission else { return }
         let keyCode: CGKeyCode = zoomIn ? 24 : 27
         if let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true) {
-            down.flags = .maskCommand
-            down.post(tap: .cghidEventTap)
+            down.flags = .maskCommand; down.post(tap: .cghidEventTap)
         }
         if let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
-            up.flags = .maskCommand
-            up.post(tap: .cghidEventTap)
+            up.flags = .maskCommand; up.post(tap: .cghidEventTap)
         }
     }
     
@@ -1646,58 +1260,45 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
         cancelPendingHandLeftClick()
         if isHandDragging {
             isHandDragging = false
-            if hasAccessibilityPermission {
-                postMouseButton(right: false, down: false, at: lastFilteredPoint, clickState: 1)
-            }
+            if hasAccessibilityPermission { postMouseButton(right: false, down: false, at: lastFilteredPoint) }
         }
-        if isHandScrolling {
-            isHandScrolling = false
-            isScrollingNow = false
-            scrollDirectionLabel = "居中"
-            handScrollPendingPixels = 0
-            handScrollRemainder = 0
-        }
+        isHandScrolling = false
+        resetScrollState(sendEndIfNeeded: true)
         isTwoHandZooming = false
         isHandCursorFrozen = false
     }
     
-    // MARK: - 开关控制、全屏 5 步手势校准、三击 Esc / 点击十字重置居中
+    // MARK: - 开关、5 步校准与重置居中
     func toggleControl(fromShortcut: Bool = false) {
         if isControlEnabled {
             releaseHandHoldIfNeeded()
             handGestureState = .idle
             isControlEnabled = false
             updateHandRenderLoopState()
-            isScrollingNow = false
             resetPrecisionState()
-            lastActionText = fromShortcut ? "双击 Esc：已暂停控制" : "已暂停鼠标控制"
+            lastActionText = "已暂停控制（双击 Esc 可重新启动）"
             if fromShortcut { NSSound(named: NSSound.Name("Pop"))?.play() }
             return
         }
-        
         guard hasAccessibilityPermission else {
             if !fromShortcut { requestAccessibilityPermission() }
-            lastActionText = "请先在系统设置开启「辅助功能」权限"
+            lastActionText = "请先点击右上角「开启权限」"
             if fromShortcut { NSSound.beep() }
             return
         }
         guard isCameraRunning else {
             lastActionText = "请先开启摄像头权限"
-            if fromShortcut { NSSound.beep() }
             return
         }
         guard isHandCalibrated else {
             if !fromShortcut { startFourCornerCalibration() }
-            lastActionText = "请先完成一次「四角校准」后再启动"
-            if fromShortcut { NSSound.beep() }
             return
         }
-        
         resetPrecisionState()
         handGestureState = .idle
         isControlEnabled = true
         updateHandRenderLoopState()
-        lastActionText = "已启动 · 食指单左/双右/长按拖 · 中指上下滑页"
+        lastActionText = "控制中 · 双击 Esc 暂停 · 三击 Esc 居中"
         if fromShortcut { NSSound(named: NSSound.Name("Glass"))?.play() }
     }
     
@@ -1706,17 +1307,15 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
         handGestureState = .idle
         isControlEnabled = false
         stopHandRenderLoop()
-        isScrollingNow = false
         resetPrecisionState()
         capturedHandCorners = []
         pendingHandCalibration = nil
         centerHandSamples = []
         centerSamplingStart = nil
-        
         calibrationStage = .corner(.topLeft)
         showFullscreenCalibration = true
         handExtraOffsetUV = .zero
-        lastActionText = "第 1/5 步：手掌舒适移至【左上角】按「空格键」"
+        lastActionText = "校准第 1/5 步：手掌移到画面左上角，按空格键"
     }
     
     func cancelCalibration() {
@@ -1726,494 +1325,251 @@ final class VisionHandMouseEngine: NSObject, ObservableObject {
         pendingHandCalibration = nil
         centerHandSamples = []
         centerSamplingStart = nil
-        syncCalibrationState()
-        lastActionText = isHandCalibrated ? "已取消重新校准，保留上次标定" : "已取消校准"
+        if let cal = handCalibration { handExtraOffsetUV = cal.baseOffsetUV }
+        lastActionText = isHandCalibrated ? "已取消校准" : "请完成一次校准后再启动"
     }
     
     func handleCalibrationSpacePress() {
         guard let stage = calibrationStage else { return }
         switch stage {
         case .corner(let corner):
-            guard isHandDetected, let stablePalm = averageRecentHandPoints() else {
-                lastActionText = "未检测到手掌，请把手举到摄像头画面内"
+            guard isHandDetected, !recentHandPoints.isEmpty else {
+                lastActionText = "没看到手，请把手举到摄像头前"
                 NSSound.beep()
                 return
             }
-            capturedHandCorners.append(stablePalm)
+            let sum = recentHandPoints.reduce(simd_double2(0, 0), +)
+            capturedHandCorners.append(sum / Double(recentHandPoints.count))
             NSSound(named: NSSound.Name("Tink"))?.play()
-            
             if let next = CalibrationCorner(rawValue: corner.rawValue + 1) {
                 calibrationStage = .corner(next)
-                lastActionText = "第 \(next.rawValue + 1)/5 步：手掌移至【\(next.title)】按「空格键」"
+            } else if let built = HandCalibration.build(from: capturedHandCorners) {
+                pendingHandCalibration = built
+                calibrationStage = .centerReady
             } else {
-                if let built = HandCalibration.build(from: capturedHandCorners) {
-                    pendingHandCalibration = built
-                    calibrationStage = .centerReady
-                    lastActionText = "第 5/5 步：手掌自然张开悬停中心，按「空格键」居中测防抖"
-                } else {
-                    NSSound.beep()
-                    capturedHandCorners = []
-                    calibrationStage = .corner(.topLeft)
-                    lastActionText = "手部移动范围太小，请稍微拉开四个角的距离重试"
-                }
-            }
-            
-        case .centerReady:
-            guard isHandDetected else {
-                lastActionText = "未检测到手掌，请把手停在画面中央"
                 NSSound.beep()
-                return
+                capturedHandCorners = []
+                calibrationStage = .corner(.topLeft)
+                lastActionText = "四个角距离太近了，请稍微拉大移动范围重试"
             }
+        case .centerReady:
+            guard isHandDetected else { NSSound.beep(); return }
             centerHandSamples = []
             centerSamplingStart = Date()
-            calibrationStage = .centerSampling(0.0)
+            calibrationStage = .centerSampling(0)
             NSSound(named: NSSound.Name("Tink"))?.play()
-            lastActionText = "请保持手掌自然张开静止 1.2 秒，正在测算防抖基线…"
-            
         case .centerSampling:
             break
         }
     }
     
     private func finishHandCenterAndJitterSampling() {
-        guard let baseCal = pendingHandCalibration else {
-            cancelCalibration()
-            return
-        }
-        
+        guard let baseCal = pendingHandCalibration else { cancelCalibration(); return }
         let samples = centerHandSamples.isEmpty ? recentHandPoints : centerHandSamples
-        guard let centerPalm = averagePoints2D(samples) else {
-            cancelCalibration()
-            return
-        }
-        
+        guard !samples.isEmpty else { cancelCalibration(); return }
+        let centerPalm = samples.reduce(simd_double2(0, 0), +) / Double(samples.count)
         let mappedCenter = baseCal.mapRawUV(centerPalm) ?? simd_double2(0.5, 0.5)
         let offset = simd_double2(0.5, 0.5) - mappedCenter
         let bounds = CGDisplayBounds(CGMainDisplayID())
-        var points: [CGPoint] = []
-        points.reserveCapacity(samples.count)
-        
-        for p in samples {
-            if let uv = baseCal.mapToScreenUV(p, extraOffsetUV: offset) {
-                let px = bounds.minX + min(max(uv.x, 0), 1) * (bounds.width - 1)
-                let py = bounds.minY + min(max(uv.y, 0), 1) * (bounds.height - 1)
-                points.append(CGPoint(x: px, y: py))
-            }
+        let pts = samples.compactMap { p -> CGPoint? in
+            guard let uv = baseCal.mapToScreenUV(p, extraOffsetUV: offset) else { return nil }
+            return CGPoint(x: bounds.minX + min(max(uv.x, 0), 1) * (bounds.width - 1),
+                           y: bounds.minY + min(max(uv.y, 0), 1) * (bounds.height - 1))
         }
-        
-        var measuredJitterPx = 4.5
-        if points.count >= 5 {
-            let meanX = points.reduce(0.0) { $0 + $1.x } / Double(points.count)
-            let meanY = points.reduce(0.0) { $0 + $1.y } / Double(points.count)
-            let radialDists = points.map { hypot($0.x - meanX, $0.y - meanY) }.sorted()
-            let idx90 = min(Int(Double(radialDists.count - 1) * 0.90), radialDists.count - 1)
-            measuredJitterPx = radialDists[idx90]
+        var jitter = 4.5
+        if pts.count >= 5 {
+            let mx = pts.reduce(0) { $0 + $1.x } / Double(pts.count)
+            let my = pts.reduce(0) { $0 + $1.y } / Double(pts.count)
+            let d = pts.map { hypot($0.x - mx, $0.y - my) }.sorted()
+            jitter = d[min(Int(Double(d.count - 1) * 0.90), d.count - 1)]
         }
-        
-        let finalCal = baseCal.withCenterAndJitter(measuredCenter: centerPalm, jitterPx: measuredJitterPx)
+        let finalCal = baseCal.withCenterAndJitter(measuredCenter: centerPalm, jitterPx: jitter)
         handCalibration = finalCal
         savedHandCorners = capturedHandCorners
         savedHandCenter = centerPalm
         isHandCalibrated = true
         handExtraOffsetUV = finalCal.baseOffsetUV
-        currentJitterBaselinePx = finalCal.measuredJitterPx
         handCalibrationPreviewCorners = capturedHandCorners.map { CGPoint(x: $0.x, y: $0.y) }
-        
         calibrationStage = nil
         showFullscreenCalibration = false
         pendingHandCalibration = nil
-        centerHandSamples = []
-        centerSamplingStart = nil
         resetPrecisionState()
-        snapCursorAndPreviewToCenter()
+        snapCursorToCenter()
         saveSettings()
-        
         NSSound(named: NSSound.Name("Glass"))?.play()
-        lastActionText = String(format: "手势校准完成 · 防抖 %.1fpx · 2×Esc 启动", finalCal.measuredJitterPx)
+        lastActionText = "校准完成，点击「启动控制」或双击 Esc 开始"
     }
     
     func recenterToScreenMiddle(fromShortcut: Bool = false) {
-        guard let cal = handCalibration,
-              let currentPalm = averagePoints2D(Array(recentHandPoints.suffix(4))),
-              let rawUV = cal.mapRawUV(currentPalm) else {
-            lastActionText = "请把手放在摄像头画面内并完成校准后再居中"
+        guard let cal = handCalibration, !recentHandPoints.isEmpty else {
             if fromShortcut { NSSound.beep() }
             return
         }
+        let tail = Array(recentHandPoints.suffix(4))
+        let currentPalm = tail.reduce(simd_double2(0, 0), +) / Double(tail.count)
+        guard let rawUV = cal.mapRawUV(currentPalm) else { return }
         handExtraOffsetUV = simd_double2(0.5, 0.5) - rawUV
         resetPrecisionState()
-        snapCursorAndPreviewToCenter()
-        lastActionText = fromShortcut ? "三击 Esc：已将当前手位重置到十字中心" : "已将当前手位重置到屏幕中心"
+        snapCursorToCenter()
+        lastActionText = "已重置到屏幕中心"
         NSSound(named: NSSound.Name("Ping"))?.play()
     }
     
-    private func snapCursorAndPreviewToCenter() {
+    private func snapCursorToCenter() {
         let bounds = CGDisplayBounds(CGMainDisplayID())
-        let centerPt = CGPoint(x: bounds.midX, y: bounds.midY)
-        
+        let c = CGPoint(x: bounds.midX, y: bounds.midY)
         previewUV = CGPoint(x: 0.5, y: 0.5)
-        lastFilteredPoint = centerPt
-        stabilizedPoint = centerPt
-        handTargetPoint = centerPt
-        handRenderedPoint = centerPt
-        filterX.reset(to: centerPt.x)
-        filterY.reset(to: centerPt.y)
-        
-        if hasAccessibilityPermission {
-            moveCursorAbsolute(to: centerPt)
-        }
+        lastFilteredPoint = c; stabilizedPoint = c
+        handTargetPoint = c; handRenderedPoint = c
+        filterX.reset(to: c.x); filterY.reset(to: c.y)
+        if hasAccessibilityPermission { moveCursorAbsolute(to: c) }
     }
     
     private func resetPrecisionState() {
-        filterX.reset()
-        filterY.reset()
-        stabilizedPoint = nil
-        handTargetPoint = nil
-        handRenderedPoint = nil
-        isHandCursorFrozen = false
-        handScrollPendingPixels = 0
-        handScrollRemainder = 0
-        prevFilteredForSpeed = nil
-        smoothedSpeedPxPerSec = 0
-        cursorHistory.removeAll()
-        sniperAnchorRaw = nil
-        sniperAnchorScreen = nil
-        sniperExitOffset = .zero
-        prevRawScreenPoint = nil
+        filterX.reset(); filterY.reset()
+        stabilizedPoint = nil; handTargetPoint = nil; handRenderedPoint = nil
+        isHandCursorFrozen = false; prevFilteredForSpeed = nil; smoothedSpeedPxPerSec = 0
+        resetScrollState(sendEndIfNeeded: false)
     }
     
-    func refreshAccessibilityStatus() {
-        hasAccessibilityPermission = AXIsProcessTrusted()
-    }
+    func refreshAccessibilityStatus() { hasAccessibilityPermission = AXIsProcessTrusted() }
     
     func requestAccessibilityPermission() {
-        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
         refreshAccessibilityStatus()
     }
     
-    // MARK: - 光标平滑与自适应防抖死区（摄像头高响应曲线）
-    private func applyCursorStabilization(
-        rawScreen: CGPoint,
-        bounds: CGRect,
-        dt: Double,
-        measuredJitterPx: Double
-    ) -> CGPoint {
-        let desiredPoint: CGPoint
-        if sniperEnabled && isSniperActive {
-            if sniperAnchorRaw == nil {
-                sniperAnchorRaw = rawScreen
-                sniperAnchorScreen = stabilizedPoint ?? lastFilteredPoint ?? CGEvent(source: nil)?.location ?? rawScreen
-            }
-            let anchorRaw = sniperAnchorRaw!
-            let anchorScr = sniperAnchorScreen!
-            let sx = min(max(anchorScr.x + (rawScreen.x - anchorRaw.x) * sniperScale, bounds.minX), bounds.maxX - 1)
-            let sy = min(max(anchorScr.y + (rawScreen.y - anchorRaw.y) * sniperScale, bounds.minY), bounds.maxY - 1)
-            desiredPoint = CGPoint(x: sx, y: sy)
-            sniperExitOffset = CGPoint(x: sx - rawScreen.x, y: sy - rawScreen.y)
-        } else {
-            if sniperAnchorRaw != nil {
-                sniperAnchorRaw = nil
-                sniperAnchorScreen = nil
-            }
-            if abs(sniperExitOffset.x) > 0.4 || abs(sniperExitOffset.y) > 0.4 {
-                if let prevRaw = prevRawScreenPoint {
-                    let moveDist = hypot(rawScreen.x - prevRaw.x, rawScreen.y - prevRaw.y)
-                    if moveDist > 1.2 {
-                        let decay = exp(-moveDist * 0.016)
-                        sniperExitOffset.x *= decay
-                        sniperExitOffset.y *= decay
-                    }
-                }
-            } else {
-                sniperExitOffset = .zero
-            }
-            desiredPoint = CGPoint(
-                x: min(max(rawScreen.x + sniperExitOffset.x, bounds.minX), bounds.maxX - 1),
-                y: min(max(rawScreen.y + sniperExitOffset.y, bounds.minY), bounds.maxY - 1)
-            )
+    private func applyCursorStabilization(rawScreen: CGPoint, dt: Double, measuredJitterPx: Double) -> CGPoint {
+        let baseSmooth = min(smoothness + min(measuredJitterPx / 35.0, 0.18), 0.94)
+        filterX.minCutoff = max(0.75, 3.6 - baseSmooth * 2.75)
+        filterX.beta = 0.036 - smoothness * 0.020
+        filterY.minCutoff = filterX.minCutoff
+        filterY.beta = filterX.beta
+        
+        let filteredPt = CGPoint(x: filterX.filter(rawScreen.x, dt: dt), y: filterY.filter(rawScreen.y, dt: dt))
+        if let prevF = prevFilteredForSpeed {
+            let speed = hypot(filteredPt.x - prevF.x, filteredPt.y - prevF.y) / dt
+            smoothedSpeedPxPerSec = smoothedSpeedPxPerSec * 0.72 + speed * 0.28
         }
-        prevRawScreenPoint = rawScreen
+        prevFilteredForSpeed = filteredPt
         
-        let jitterBoost = antiJitterEnabled ? min(measuredJitterPx / 35.0, 0.18) : 0.0
-        let baseSmooth = min(smoothness + jitterBoost, 0.94)
-        let effectiveSmoothness = (sniperEnabled && isSniperActive) ? min(max(baseSmooth + 0.20, 0.80), 0.96) : baseSmooth
-        
-        let minCutoff = max(0.75, 3.6 - effectiveSmoothness * 2.75)
-        let beta = (sniperEnabled && isSniperActive) ? 0.004 : (0.036 - smoothness * 0.020)
-        filterX.minCutoff = minCutoff
-        filterX.beta = beta
-        filterY.minCutoff = minCutoff
-        filterY.beta = beta
-        
-        let fx = filterX.filter(desiredPoint.x, dt: dt)
-        let fy = filterY.filter(desiredPoint.y, dt: dt)
-        let filteredPt = CGPoint(x: fx, y: fy)
-        
-        let finalPt: CGPoint
-        if antiJitterEnabled {
-            if let prevF = prevFilteredForSpeed {
-                let instSpeed = hypot(filteredPt.x - prevF.x, filteredPt.y - prevF.y) / dt
-                smoothedSpeedPxPerSec = smoothedSpeedPxPerSec * 0.72 + instSpeed * 0.28
-            }
-            prevFilteredForSpeed = filteredPt
-            
-            let rawDeadzone = min(max(measuredJitterPx * 1.25, 1.8), 18.0)
-            let speedFactor = 1.0 / (1.0 + smoothedSpeedPxPerSec / 280.0)
-            let effectiveDeadzone = (sniperEnabled && isSniperActive)
-                ? rawDeadzone * 0.45 * speedFactor
-                : rawDeadzone * speedFactor
-            
-            if let anchor = stabilizedPoint {
-                let dx = filteredPt.x - anchor.x
-                let dy = filteredPt.y - anchor.y
-                let dist = hypot(dx, dy)
-                if dist <= effectiveDeadzone {
-                    finalPt = anchor
-                } else {
-                    let pull = dist - effectiveDeadzone
-                    finalPt = CGPoint(
-                        x: anchor.x + (dx / dist) * pull,
-                        y: anchor.y + (dy / dist) * pull
-                    )
-                }
-            } else {
-                finalPt = filteredPt
-            }
-            stabilizedPoint = finalPt
-        } else {
-            finalPt = filteredPt
-            stabilizedPoint = filteredPt
+        let deadzone = min(max(measuredJitterPx * 1.25, 1.8), 18.0) / (1.0 + smoothedSpeedPxPerSec / 280.0)
+        if let anchor = stabilizedPoint {
+            let dx = filteredPt.x - anchor.x, dy = filteredPt.y - anchor.y
+            let dist = hypot(dx, dy)
+            if dist <= deadzone { return anchor }
+            let pull = dist - deadzone
+            let out = CGPoint(x: anchor.x + (dx / dist) * pull, y: anchor.y + (dy / dist) * pull)
+            stabilizedPoint = out
+            return out
         }
-        return finalPt
+        stabilizedPoint = filteredPt
+        return filteredPt
     }
     
-    private func resolveTimeTravelPoint(at now: Date) -> CGPoint? {
-        guard timeTravelEnabled, !cursorHistory.isEmpty else {
-            return lastFilteredPoint ?? CGEvent(source: nil)?.location
-        }
-        let targetTime = now.addingTimeInterval(-timeTravelMs / 1000.0)
-        var best = cursorHistory[0]
-        var minDiff = abs(best.time.timeIntervalSince(targetTime))
-        for sample in cursorHistory {
-            let diff = abs(sample.time.timeIntervalSince(targetTime))
-            if diff < minDiff {
-                minDiff = diff
-                best = sample
-            }
-        }
-        return best.point
-    }
-    
-    private func averageRecentHandPoints() -> simd_double2? {
-        averagePoints2D(recentHandPoints)
-    }
-    
-    private func averagePoints2D(_ pts: [simd_double2]) -> simd_double2? {
-        guard !pts.isEmpty else { return nil }
-        var sum = simd_double2(0, 0)
-        for p in pts { sum += p }
-        return sum / Double(pts.count)
-    }
-    
-    // MARK: - macOS 系统级光标、点击、拖拽与平滑滚轮
-    private func moveCursorAbsolute(to target: CGPoint) {
-        moveCursorRaw(to: target, draggingLeft: isHandDragging)
-    }
+    private func moveCursorAbsolute(to target: CGPoint) { moveCursorRaw(to: target, draggingLeft: isHandDragging) }
     
     private func moveCursorRaw(to target: CGPoint, draggingLeft: Bool) {
-        let moveType: CGEventType = draggingLeft ? .leftMouseDragged : .mouseMoved
-        if let move = CGEvent(
-            mouseEventSource: nil,
-            mouseType: moveType,
-            mouseCursorPosition: target,
-            mouseButton: .left
-        ) {
-            if draggingLeft { move.flags = [] }
-            move.post(tap: .cghidEventTap)
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: draggingLeft ? .leftMouseDragged : .mouseMoved, mouseCursorPosition: target, mouseButton: .left) {
+            if draggingLeft { ev.flags = [] }
+            ev.post(tap: .cghidEventTap)
         }
     }
     
-    private func performSmoothScroll(pixelDeltaY: Int32) {
-        guard let event = CGEvent(
-            scrollWheelEvent2Source: nil,
-            units: .pixel,
-            wheelCount: 1,
-            wheel1: pixelDeltaY,
-            wheel2: 0,
-            wheel3: 0
-        ) else { return }
+    private func postTrackpadScroll(pixelDeltaY: Int32, pixelDeltaX: Int32, scrollPhase: Int64, momentumPhase: Int64) {
+        guard hasAccessibilityPermission,
+              let event = CGEvent(
+                scrollWheelEvent2Source: nil,
+                units: .pixel,
+                wheelCount: 2,
+                wheel1: pixelDeltaY,
+                wheel2: pixelDeltaX,
+                wheel3: 0
+              ) else { return }
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        if let phaseField = CGEventField(rawValue: 99) {
+            event.setIntegerValueField(phaseField, value: scrollPhase)
+        }
+        if let momentumField = CGEventField(rawValue: 123) {
+            event.setIntegerValueField(momentumField, value: momentumPhase)
+        }
         event.post(tap: .cghidEventTap)
     }
     
-    private func postMouseButton(
-        right: Bool,
-        down: Bool,
-        at overridePoint: CGPoint? = nil,
-        clickState: Int64 = 1
-    ) {
-        guard hasAccessibilityPermission else { return }
-        guard let loc = overridePoint ?? lastFilteredPoint ?? CGEvent(source: nil)?.location else { return }
-        
-        let type: CGEventType
-        if right {
-            type = down ? .rightMouseDown : .rightMouseUp
-        } else {
-            type = down ? .leftMouseDown : .leftMouseUp
-        }
-        let button: CGMouseButton = right ? .right : .left
-        
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: loc, mouseButton: button) {
-            ev.setIntegerValueField(.mouseEventClickState, value: clickState)
+    private func postMouseButton(right: Bool, down: Bool, at overridePoint: CGPoint? = nil) {
+        guard hasAccessibilityPermission, let loc = overridePoint ?? lastFilteredPoint ?? CGEvent(source: nil)?.location else { return }
+        let type: CGEventType = right ? (down ? .rightMouseDown : .rightMouseUp) : (down ? .leftMouseDown : .leftMouseUp)
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: loc, mouseButton: right ? .right : .left) {
+            ev.setIntegerValueField(.mouseEventClickState, value: 1)
             ev.flags = []
             ev.post(tap: .cghidEventTap)
         }
     }
     
-    // MARK: - 全局双击/三击 Esc 与狙击精瞄键监听
     private func installGlobalEventTapIfPossible() {
         guard eventTap == nil, hasAccessibilityPermission else { return }
-        
         let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
-            | CGEventMask(1 << CGEventType.flagsChanged.rawValue)
         let refcon = Unmanaged.passUnretained(self).toOpaque()
-        
         guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask,
             callback: { _, type, event, userInfo in
                 guard let userInfo else { return Unmanaged.passUnretained(event) }
                 let engine = Unmanaged<VisionHandMouseEngine>.fromOpaque(userInfo).takeUnretainedValue()
-                
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                     Task { @MainActor in engine.reenableEventTap() }
                     return Unmanaged.passUnretained(event)
                 }
-                
-                if type == .flagsChanged {
-                    let rawFlags = event.flags.rawValue
-                    Task { @MainActor in
-                        engine.handleModifierFlags(CGEventFlags(rawValue: rawFlags))
-                    }
-                } else if type == .keyDown {
-                    let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-                    let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-                    if !isRepeat && (keyCode == 53 || keyCode == 49) {
-                        Task { @MainActor in
-                            engine.handleKeyCode(Int(keyCode))
-                        }
-                    }
+                let code = event.getIntegerValueField(.keyboardEventKeycode)
+                if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 && (code == 53 || code == 49) {
+                    Task { @MainActor in engine.handleKeyCode(Int(code)) }
                 }
                 return Unmanaged.passUnretained(event)
-            },
-            userInfo: refcon
-        ) else {
-            isGlobalEscReady = false
-            return
-        }
-        
+            }, userInfo: refcon
+        ) else { return }
         eventTap = tap
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         runLoopSource = source
-        if let source {
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        }
+        if let source { CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes) }
         CGEvent.tapEnable(tap: tap, enable: true)
-        isGlobalEscReady = true
     }
     
-    private func reenableEventTap() {
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: true)
-        }
-    }
+    private func reenableEventTap() { if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) } }
     
     private func tearDownEventTap() {
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            runLoopSource = nil
-        }
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
-            eventTap = nil
-        }
-        isGlobalEscReady = false
+        if let source = runLoopSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes); runLoopSource = nil }
+        if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap); eventTap = nil }
     }
     
     private func installLocalFallbackMonitor() {
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            var handledLocally = false
+            var handled = false
             MainActor.assumeIsolated {
-                if self.eventTap != nil {
-                    if event.type == .keyDown && event.keyCode == 49 && self.isCalibrating {
-                        handledLocally = true
-                    }
-                    return
-                }
-                if event.type == .flagsChanged {
-                    if let cgFlags = event.cgEvent?.flags {
-                        self.handleModifierFlags(cgFlags)
-                    }
-                } else if event.type == .keyDown && !event.isARepeat && (event.keyCode == 53 || event.keyCode == 49) {
+                if self.eventTap == nil && !event.isARepeat && (event.keyCode == 53 || event.keyCode == 49) {
                     self.handleKeyCode(Int(event.keyCode))
-                    if event.keyCode == 49 && self.isCalibrating {
-                        handledLocally = true
-                    }
                 }
+                if event.keyCode == 49 && self.isCalibrating { handled = true }
             }
-            return handledLocally ? nil : event
-        }
-    }
-    
-    private func handleModifierFlags(_ flags: CGEventFlags) {
-        let shouldSnipe = sniperEnabled && sniperKey.isPressed(in: flags)
-        if shouldSnipe != isSniperActive {
-            isSniperActive = shouldSnipe
+            return handled ? nil : event
         }
     }
     
     private func handleKeyCode(_ keyCode: Int) {
-        if keyCode == 49 {
-            if isCalibrating {
-                handleCalibrationSpacePress()
-            }
-            return
-        }
-        
-        if keyCode == 53 {
-            if isCalibrating {
-                cancelCalibration()
-                escActionTask?.cancel()
-                escPressCount = 0
-                return
-            }
-            
-            escActionTask?.cancel()
-            escPressCount += 1
-            
-            if escPressCount >= 3 {
-                escPressCount = 0
-                recenterToScreenMiddle(fromShortcut: true)
-                return
-            }
-            
-            let currentCount = escPressCount
-            let waitNs = UInt64(escMultiPressWindow * 1_000_000_000)
-            escActionTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: waitNs)
-                guard let self, !Task.isCancelled else { return }
-                self.escPressCount = 0
-                if currentCount == 2 {
-                    self.toggleControl(fromShortcut: true)
-                }
-            }
+        if keyCode == 49 && isCalibrating { handleCalibrationSpacePress(); return }
+        guard keyCode == 53 else { return }
+        if isCalibrating { cancelCalibration(); escActionTask?.cancel(); escPressCount = 0; return }
+        escActionTask?.cancel()
+        escPressCount += 1
+        if escPressCount >= 3 { escPressCount = 0; recenterToScreenMiddle(fromShortcut: true); return }
+        let count = escPressCount
+        escActionTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 480_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.escPressCount = 0
+            if count == 2 { self.toggleControl(fromShortcut: true) }
         }
     }
 }

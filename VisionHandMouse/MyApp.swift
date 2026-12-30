@@ -1,9 +1,12 @@
 import SwiftUI
 
-@main struct MyApp: App {
+@main
+struct AuraCursorApp: App {
     var body: some Scene {
-        WindowGroup {
+        WindowGroup("AuraCursor") {
             ContentView()
         }
+        .windowResizability(.contentSize)
     }
 }
+
